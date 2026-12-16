@@ -1,0 +1,10 @@
+{
+  "name": "Cosa Nostr ----- APK V1.0.3-----bugfixes \u0026 set to web",
+  "description": "Decentralized Nostr client with Handshake (HNS), ICANN, ENS, and NIP-05 identity resolution, encrypted DMs, and standalone PWA/Android architecture.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

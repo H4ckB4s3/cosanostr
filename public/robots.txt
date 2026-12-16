@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /api/dns/
+Disallow: /api/nip05/
+Disallow: /api/relay/
+Disallow: /api/lnurl/
+Disallow: /ws/
+
+Sitemap: https://cosanostr/sitemap.xml
