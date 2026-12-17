@@ -78,12 +78,16 @@ export function normalizeRelayUrl(raw: string): string {
   }
 }
 
+export function isWalletRelayUrl(url: string): boolean {
+  return /(?:^wss?:\/\/nwc\.|nostrwalletconnect|\/v1\/.*secret)/i.test(url);
+}
+
 export function parseNip65Tags(event: NostrEvent): RelayConfig[] {
   const seen = new Map<string, RelayConfig>();
   for (const tag of event.tags || []) {
     if (tag[0] !== 'r' || !tag[1]) continue;
     const url = normalizeRelayUrl(tag[1]);
-    if (!url) continue;
+    if (!url || isWalletRelayUrl(url)) continue;
     const mode = (tag[2] || '').toLowerCase().trim();
     const read = mode === '' || mode === 'read';
     const write = mode === '' || mode === 'write';

@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { nip19 } from 'nostr-tools';
 import {
   buildApexSearchUrl,
   buildApexTabUrl,
+  buildBootstrapIdentityFromSsr,
   buildShareableProfileUrl,
   extractRouteTarget,
   getApexOriginFromLocation,
   isSubdomainCosanostrHost,
 } from '../src/lib/identity/resolver.ts';
+import { splitNoteContent } from '../src/components/NoteCard.tsx';
+import { extractOgMetaFromHtml, fetchLinkPreviewServer } from '../server/linkPreview.ts';
 import { formatFollowDisplay } from '../src/components/FollowingView.tsx';
 import {
   isReplyNote,
@@ -353,3 +357,69 @@ test('QrShareModal builds Profile (without https://), Web, Npub, and optional NI
     },
   ]);
 });
+
+test('injectSeoAndOgHtml embeds SSR TXT/npub bootstrap tags and buildBootstrapIdentityFromSsr hydrates synchronously', () => {
+  const sampleNpub = nip19.npubEncode('11'.repeat(32));
+  const baseHtml = `<!doctype html><html><head><title>Default</title></head><body></body></html>`;
+  const rendered = injectSeoAndOgHtml(baseHtml, {
+    origin: 'https://cosanostr',
+    descriptor: { template: 'tld', routeMode: 'tld', identifier: 'hnstld' },
+    npub: sampleNpub,
+    txtRecords: [`nostr:${sampleNpub}`, 'ln:alice@getalby.com', 'x:alice'],
+  });
+
+  assert.match(rendered, /<meta name="cosanostr:route-npub" content="npub1[a-z0-9]+"/);
+  assert.match(rendered, /<meta name="cosanostr:route-txt" content=/);
+
+  const hydrated = buildBootstrapIdentityFromSsr({
+    identifier: 'hnstld',
+    npub: sampleNpub,
+    txtRecords: [`nostr:${sampleNpub}`, 'ln:alice@getalby.com', 'x:alice'],
+  });
+  assert.ok(hydrated);
+  assert.equal(hydrated.kind, 'hns_tld');
+  assert.equal(hydrated.domain, 'hnstld');
+  assert.equal(hydrated.npub, sampleNpub);
+  assert.equal(hydrated.verificationStatus, 'verified_dns_txt');
+  assert.equal(hydrated.txtFields.ln, 'alice@getalby.com');
+  assert.equal(hydrated.txtFields.socials[0]?.key, 'x');
+});
+
+test('splitNoteContent extracts embeddable OG preview links while excluding images, videos, and YouTube', () => {
+  const note =
+    'Check out https://hnstld.cosanostr and https://example.com/post.html plus https://img.example.com/pic.png and https://youtu.be/dQw4w9WgXcQ';
+  const parts = splitNoteContent(note);
+  assert.deepEqual(parts.images, ['https://img.example.com/pic.png']);
+  assert.equal(parts.youtube, 'dQw4w9WgXcQ');
+  assert.deepEqual(parts.links, ['https://hnstld.cosanostr/', 'https://example.com/post.html']);
+});
+
+test('extractOgMetaFromHtml and fetchLinkPreviewServer resolve Cosa Nostr passports and reject unsafe schemes', async () => {
+  const html = `<!doctype html><html><head>
+    <title>Fallback Title</title>
+    <meta content="Nostr Article &amp; Notes" property="og:title" />
+    <meta property="og:description" content="Decentralized &#39;social&#39; identity" />
+    <meta property="og:image" content="/assets/preview.png" />
+    <meta property="og:site_name" content="ExampleSite" />
+  </head><body></body></html>`;
+  const parsed = extractOgMetaFromHtml(html, 'https://example.com/article');
+  assert.equal(parsed.title, 'Nostr Article & Notes');
+  assert.equal(parsed.description, "Decentralized 'social' identity");
+  assert.equal(parsed.image, 'https://example.com/assets/preview.png');
+  assert.equal(parsed.siteName, 'ExampleSite');
+
+  const xssMeta = extractOgMetaFromHtml(
+    `<meta property="og:image" content="javascript:alert(1)" />`,
+    'https://example.com'
+  );
+  assert.equal(xssMeta.image, null);
+
+  const validNpub = nip19.npubEncode('22'.repeat(32));
+  const cosanostrPreview = await fetchLinkPreviewServer(`https://${validNpub}.cosanostr`);
+  assert.equal(cosanostrPreview.isCosanostrProfile, true);
+  assert.equal(cosanostrPreview.title, validNpub);
+  assert.equal(cosanostrPreview.description, validNpub);
+  assert.doesNotMatch(cosanostrPreview.title, /Handshake TLD Nostr Passport/i);
+  assert.match(cosanostrPreview.image || '', /^\/api\/og\/passport\.png\?/);
+});
+

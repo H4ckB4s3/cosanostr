@@ -54,6 +54,7 @@ import { ToastContainer, type ToastMessage } from './components/Toast.tsx';
 import {
   buildApexSearchUrl,
   buildApexTabUrl,
+  buildBootstrapIdentityFromSsr,
   classifyIdentifier,
   clearResolverCaches,
   extractRouteTarget,
@@ -229,11 +230,66 @@ export default function App() {
     setAuthModalOpen(true);
   }, []);
 
-  // Navigation & Search (opens on Home with login options by default)
-  const [view, setView] = useState<NavView>('home');
-  const [searchInput, setSearchInput] = useState('');
+  const initialRoute = useMemo(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return { bootstrapIdentity: null as ResolvedIdentity | null };
+    }
+    const metaTarget =
+      document.querySelector('meta[name="cosanostr:route-target"]')?.getAttribute('content') || '';
+    const metaNpub =
+      document.querySelector('meta[name="cosanostr:route-npub"]')?.getAttribute('content') || '';
+    const metaTxtRaw =
+      document.querySelector('meta[name="cosanostr:route-txt"]')?.getAttribute('content') || '';
+
+    const target = extractRouteTarget({
+      hostname: window.location.hostname,
+      pathname: window.location.pathname,
+      search: window.location.search,
+      hash: window.location.hash,
+      metaTarget: metaTarget || undefined,
+    });
+
+    let txtRecords: string[] = [];
+    if (metaTxtRaw) {
+      try {
+        const parsed = JSON.parse(metaTxtRaw);
+        if (Array.isArray(parsed)) {
+          txtRecords = parsed.filter((x): x is string => typeof x === 'string');
+        }
+      } catch {
+        // ignore invalid serialized TXT meta
+      }
+    }
+
+    const bootstrapIdentity =
+      target.identifier && metaNpub
+        ? buildBootstrapIdentityFromSsr({
+            identifier: target.identifier,
+            npub: metaNpub,
+            txtRecords,
+          })
+        : null;
+
+    return {
+      identifier: target.identifier,
+      view: target.view,
+      tag: target.tag,
+      bootstrapIdentity,
+    };
+  }, []);
+
+  // Navigation & Search (deep-links / hnstld.cosanostr open directly on Profile without Home login flash)
+  const [view, setView] = useState<NavView>(() =>
+    initialRoute.identifier ? 'profile' : initialRoute.view || 'home'
+  );
+  const [searchInput, setSearchInput] = useState(() => initialRoute.identifier || '');
   const [resolvingSearch, setResolvingSearch] = useState(false);
-  const [activeProfile, setActiveProfile] = useState<ResolvedIdentity | null>(null);
+  const [resolvingInitialRoute, setResolvingInitialRoute] = useState(() =>
+    Boolean(initialRoute.identifier && !initialRoute.bootstrapIdentity)
+  );
+  const [activeProfile, setActiveProfile] = useState<ResolvedIdentity | null>(
+    () => initialRoute.bootstrapIdentity
+  );
   const [openProfileInEdit, setOpenProfileInEdit] = useState(false);
   const [composerModalOpen, setComposerModalOpen] = useState(false);
   const [dmTargetHex, setDmTargetHex] = useState<string | null>(null);
@@ -264,7 +320,7 @@ export default function App() {
   const [homeLoading, setHomeLoading] = useState(false);
   const [exploreLoading, setExploreLoading] = useState(false);
   const [exploreTab, setExploreTab] = useState<'latest' | 'tags' | 'media'>('latest');
-  const [activeTag, setActiveTag] = useState<string>('');
+  const [activeTag, setActiveTag] = useState<string>(() => initialRoute.tag || '');
   const [exploreFilter, setExploreFilter] = useState<SpamFilterConfig>(() =>
     loadExploreFilter()
   );
@@ -876,6 +932,7 @@ export default function App() {
             return;
           } finally {
             setResolvingSearch(false);
+            setResolvingInitialRoute(false);
           }
         }
       }
@@ -894,11 +951,24 @@ export default function App() {
           setView('profile');
           return;
         }
-        setActiveProfile(resolved);
+        setActiveProfile((prev) => {
+          if (
+            prev &&
+            prev.hex &&
+            resolved.hex &&
+            prev.hex === resolved.hex &&
+            resolved.txtFields.rawRecords.length === 0 &&
+            prev.txtFields.rawRecords.length > 0
+          ) {
+            return { ...resolved, txtFields: prev.txtFields };
+          }
+          return resolved;
+        });
         setView('profile');
         setSearchInput('');
       } finally {
         setResolvingSearch(false);
+        setResolvingInitialRoute(false);
       }
     },
     [hydrateEvents, notify]
@@ -906,22 +976,14 @@ export default function App() {
 
   // Initial URL routing + Native Android deep link handler
   useEffect(() => {
-    const metaTargetEl = document.querySelector('meta[name="cosanostr:route-target"]');
-    const target = extractRouteTarget({
-      hostname: window.location.hostname,
-      pathname: window.location.pathname,
-      search: window.location.search,
-      hash: window.location.hash,
-      metaTarget: metaTargetEl?.getAttribute('content') || undefined,
-    });
-    if (target.identifier) {
-      setSearchInput(target.identifier);
-      void openIdentifier(target.identifier);
-    } else if (target.view) {
-      if (target.view === 'explore' && target.tag) {
-        setActiveTag(target.tag);
+    if (initialRoute.identifier) {
+      setSearchInput(initialRoute.identifier);
+      void openIdentifier(initialRoute.identifier);
+    } else if (initialRoute.view) {
+      if (initialRoute.view === 'explore' && initialRoute.tag) {
+        setActiveTag(initialRoute.tag);
       }
-      setView(target.view);
+      setView(initialRoute.view);
     }
 
     const onDeepLink = (ev: Event) => {
@@ -937,7 +999,7 @@ export default function App() {
     };
     window.addEventListener('cosanostr-deeplink', onDeepLink);
     return () => window.removeEventListener('cosanostr-deeplink', onDeepLink);
-  }, [openIdentifier]);
+  }, [initialRoute, openIdentifier]);
 
   // Dynamic Document SEO & clean Web URL history sync
   const initialMountRef = useRef(true);
@@ -2049,7 +2111,7 @@ export default function App() {
               ) : (
                 <>
                   {/* Onboarding options on Home when no account is configured yet */}
-                  {!signer && (
+                  {!signer && !resolvingInitialRoute && (
                     <div className="py-8 px-6 max-w-md mx-auto text-center space-y-4 border-b border-[var(--border)]">
                       <div className="space-y-1.5">
                         <h3 className="text-base font-bold text-[var(--text)]">
@@ -2502,6 +2564,16 @@ export default function App() {
                 onNotify={notify}
                 onIdentityUpdated={setActiveProfile}
               />
+            ) : resolvingSearch || resolvingInitialRoute ? (
+              <div className="py-14 px-6 max-w-md mx-auto text-center space-y-3">
+                <Loader2 className="w-7 h-7 animate-spin text-[var(--accent)] mx-auto" />
+                <p className="text-sm font-semibold text-[var(--text)]">
+                  Resolving profile{searchInput ? ` for ${searchInput}` : ''}…
+                </p>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Checking HNS / DNS / ENS records and fetching Nostr metadata.
+                </p>
+              </div>
             ) : !signer && (vault || appPinLock) ? (
               <div className="py-10 px-4">
                 <PinUnlockPad

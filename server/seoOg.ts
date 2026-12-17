@@ -39,7 +39,10 @@ const INTERNAL_PREFIXES = [
   '/@',
 ];
 
-const OG_LOOKUP_CACHE = new Map<string, { npub: string | null; ts: number }>();
+const OG_LOOKUP_CACHE = new Map<
+  string,
+  { npub: string | null; records: string[]; ts: number }
+>();
 const OG_LOOKUP_TTL_MS = 5 * 60 * 1000;
 
 export function escapeHtmlAttr(input: string): string {
@@ -96,69 +99,81 @@ export function extractHexFromTxtRecord(rec: string): string | null {
   return null;
 }
 
-export async function quickLookupNpubForOg(
+export async function quickLookupProfileForOg(
   identifier: string,
-  timeoutMs = 850
-): Promise<string | null> {
+  timeoutMs = 700
+): Promise<{ npub: string | null; records: string[] }> {
   const clean = sanitizeOgIdentifier(identifier).toLowerCase();
-  if (!clean || clean.includes('@')) return null;
+  if (!clean || clean.includes('@')) return { npub: null, records: [] };
 
   if (clean.startsWith('npub1')) {
     try {
       const dec = nip19.decode(clean);
-      if (dec.type === 'npub') return clean;
+      if (dec.type === 'npub') return { npub: clean, records: [] };
     } catch {
-      return null;
+      return { npub: null, records: [] };
     }
   }
 
   const cached = OG_LOOKUP_CACHE.get(clean);
   if (cached && Date.now() - cached.ts < OG_LOOKUP_TTL_MS) {
-    return cached.npub;
+    return { npub: cached.npub, records: cached.records };
   }
 
-  const dnsServers = DEFAULT_DNS_SERVERS.slice(0, 2).map((d) => d.ip);
+  const dnsServers = DEFAULT_DNS_SERVERS.slice(0, 4).map((d) => d.ip);
 
-  const lookupPromise = (async (): Promise<string | null> => {
+  const lookupPromise = (async (): Promise<{ npub: string | null; records: string[] }> => {
     try {
       if (clean.endsWith('.eth')) {
         const ens = await resolveEnsServer(clean, dnsServers);
+        const recs = ens.dnsTxtRecords || [];
         if (ens.nostrPubkey) {
           if (ens.nostrPubkey.toLowerCase().startsWith('npub1')) {
-            return ens.nostrPubkey.toLowerCase();
+            return { npub: ens.nostrPubkey.toLowerCase(), records: recs };
           }
           if (/^[0-9a-f]{64}$/i.test(ens.nostrPubkey)) {
-            return nip19.npubEncode(ens.nostrPubkey.toLowerCase());
+            return { npub: nip19.npubEncode(ens.nostrPubkey.toLowerCase()), records: recs };
           }
         }
-        for (const rec of ens.dnsTxtRecords || []) {
+        for (const rec of recs) {
           const hex = extractHexFromTxtRecord(rec);
-          if (hex) return nip19.npubEncode(hex);
+          if (hex) return { npub: nip19.npubEncode(hex), records: recs };
         }
-        return null;
+        return { npub: null, records: recs };
       }
 
       const txt = await resolveDnsTxtServer(clean, dnsServers, {
         fallbackDoh: false,
         dnssec: false,
       });
-      for (const rec of txt.records || []) {
+      const records = txt.records || [];
+      for (const rec of records) {
         const hex = extractHexFromTxtRecord(rec);
-        if (hex) return nip19.npubEncode(hex);
+        if (hex) return { npub: nip19.npubEncode(hex), records };
       }
-      return null;
+      return { npub: null, records };
     } catch {
-      return null;
+      return { npub: null, records: [] };
     }
   })();
 
-  const timeoutPromise = new Promise<null>((resolve) => {
-    setTimeout(() => resolve(null), timeoutMs);
+  const timeoutPromise = new Promise<{ npub: string | null; records: string[] }>((resolve) => {
+    setTimeout(() => resolve({ npub: null, records: [] }), timeoutMs);
   });
 
-  const npub = await Promise.race([lookupPromise, timeoutPromise]);
-  OG_LOOKUP_CACHE.set(clean, { npub, ts: Date.now() });
-  return npub;
+  const result = await Promise.race([lookupPromise, timeoutPromise]);
+  if (result.npub || result.records.length) {
+    OG_LOOKUP_CACHE.set(clean, { npub: result.npub, records: result.records, ts: Date.now() });
+  }
+  return result;
+}
+
+export async function quickLookupNpubForOg(
+  identifier: string,
+  timeoutMs = 700
+): Promise<string | null> {
+  const res = await quickLookupProfileForOg(identifier, timeoutMs);
+  return res.npub;
 }
 
 export function resolveEntryDescriptor(opts: {
@@ -275,6 +290,7 @@ export function injectSeoAndOgHtml(
     origin: string;
     descriptor: ResolvedEntryDescriptor;
     npub?: string | null;
+    txtRecords?: string[];
     siteTitle?: string;
     siteDescription?: string;
   }
@@ -287,6 +303,8 @@ export function injectSeoAndOgHtml(
   let pageDesc =
     opts.siteDescription ||
     'Decentralized Nostr client with Handshake (HNS), DNS, ENS, and NIP-05 TXT resolution, private & public follows, NIP-17/NIP-04 DMs, and Zaps.';
+  let ogTitle = pageTitle;
+  let ogDesc = pageDesc;
   let ogType = 'website';
   let canonicalUrl = `${cleanOrigin}/`;
   let ogImageUrl = `${cleanOrigin}/api/og/default.png`;
@@ -313,13 +331,10 @@ export function injectSeoAndOgHtml(
             ? 'npub'
             : 'sld';
 
-    pageTitle = isTld
-      ? `${id} — Handshake TLD Nostr Passport | Cosa Nostr`
-      : `${id} — Domain TXT Nostr Passport | Cosa Nostr`;
-
-    pageDesc = opts.npub
-      ? `Verified Nostr identity for ${id} (${opts.npub.slice(0, 14)}…${opts.npub.slice(-8)}) resolved via ${isTld ? 'Handshake TXT records' : 'DNS / ENS TXT records'} on Cosa Nostr.`
-      : `View the Nostr profile, social links, Lightning address, and TXT records for ${id} on Cosa Nostr.`;
+    pageTitle = `${id} | Cosa Nostr`;
+    pageDesc = opts.npub || `${id} on Cosa Nostr`;
+    ogTitle = id;
+    ogDesc = opts.npub || '';
 
     ogType = 'profile';
     canonicalUrl = isTld
@@ -332,7 +347,7 @@ export function injectSeoAndOgHtml(
     });
     if (opts.npub) ogParams.set('npub', opts.npub);
     ogImageUrl = `${cleanOrigin}/api/og/passport.png?${ogParams.toString()}`;
-    ogImageAlt = `${id} Nostr Identity Passport`;
+    ogImageAlt = id;
 
     jsonLd = {
       '@context': 'https://schema.org',
@@ -376,11 +391,17 @@ export function injectSeoAndOgHtml(
 
   upsertMeta('name', 'cosanostr:route-mode', routeMode);
   upsertMeta('name', 'cosanostr:route-target', id || '');
+  upsertMeta('name', 'cosanostr:route-npub', id && opts.npub ? opts.npub : '');
+  const serializedTxt =
+    id && Array.isArray(opts.txtRecords) && opts.txtRecords.length
+      ? JSON.stringify(opts.txtRecords.slice(0, 24)).slice(0, 2048)
+      : '';
+  upsertMeta('name', 'cosanostr:route-txt', serializedTxt);
   upsertMeta('name', 'description', pageDesc);
   upsertMeta('property', 'og:site_name', 'Cosa Nostr');
   upsertMeta('property', 'og:type', ogType);
-  upsertMeta('property', 'og:title', pageTitle);
-  upsertMeta('property', 'og:description', pageDesc);
+  upsertMeta('property', 'og:title', ogTitle);
+  upsertMeta('property', 'og:description', ogDesc);
   upsertMeta('property', 'og:url', canonicalUrl);
   upsertMeta('property', 'og:image', ogImageUrl);
   upsertMeta('property', 'og:image:type', 'image/png');
@@ -388,8 +409,8 @@ export function injectSeoAndOgHtml(
   upsertMeta('property', 'og:image:height', '630');
   upsertMeta('property', 'og:image:alt', ogImageAlt);
   upsertMeta('name', 'twitter:card', 'summary_large_image');
-  upsertMeta('name', 'twitter:title', pageTitle);
-  upsertMeta('name', 'twitter:description', pageDesc);
+  upsertMeta('name', 'twitter:title', ogTitle);
+  upsertMeta('name', 'twitter:description', ogDesc);
   upsertMeta('name', 'twitter:image', ogImageUrl);
 
   const safeJsonLd = JSON.stringify(jsonLd).replace(/</g, '\\u003c');

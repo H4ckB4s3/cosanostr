@@ -6,6 +6,7 @@ import {
 import { verifyNostrEvent, type ActiveSigner } from './crypto.ts';
 import {
   eventStore,
+  isWalletRelayUrl,
   normalizeRelayUrl,
   parseNip65Tags,
 } from './eventStore.ts';
@@ -30,31 +31,39 @@ import type {
 } from '../types.ts';
 
 export const DEFAULT_RELAYS: RelayConfig[] = [
-  { url: 'wss://relay.primal.net', read: true, write: true },
   { url: 'wss://relay.damus.io', read: true, write: true },
   { url: 'wss://nos.lol', read: true, write: true },
-  { url: 'wss://relay.snort.social', read: true, write: true },
+  { url: 'wss://relay.primal.net', read: true, write: true },
+  { url: 'wss://nostr.wine', read: true, write: true },
   { url: 'wss://nostr.mom', read: true, write: true },
-  { url: 'wss://relay.nostr.bg', read: true, write: true },
+  { url: 'wss://offchain.pub', read: true, write: true },
+  { url: 'wss://relay.snort.social', read: true, write: true },
   { url: 'wss://purplepag.es', read: true, write: false },
 ];
 
 export const INDEXER_RELAYS: string[] = [
   'wss://purplepag.es',
   'wss://indexer.coracle.social',
-  'wss://relay.nostr.band',
-  'wss://relay.primal.net',
   'wss://relay.damus.io',
+  'wss://nos.lol',
+  'wss://relay.primal.net',
 ];
 
 export const RELIABLE_NOTE_RELAYS: string[] = [
   'wss://relay.damus.io',
-  'wss://relay.primal.net',
   'wss://nos.lol',
-  'wss://relay.snort.social',
+  'wss://nostr.wine',
   'wss://nostr.mom',
-  'wss://relay.nostr.band',
+  'wss://offchain.pub',
+  'wss://eden.nostr.land',
+  'wss://relay.primal.net',
+  'wss://relay.snort.social',
 ];
+
+const DEAD_RELAY_URLS = new Set([
+  'wss://relay.nostr.bg',
+  'wss://relay.nostr.band',
+]);
 
 export const RELAYS_STORAGE_KEY = 'cosanostr-relays';
 export const EVENT_CACHE_KEY = 'cosanostr-event-cache';
@@ -64,8 +73,8 @@ const EVENT_CACHE_MAX = 200;
 const DEFAULT_REQS_PER_SEC = 6;
 const DEFAULT_BURST_TOKENS = 8;
 const DEFAULT_MAX_SUBS_PER_RELAY = 12;
-const MAX_CONCURRENT_LOGICAL_SUBS = 18;
-const MAX_TOTAL_SOCKETS = 14;
+const MAX_CONCURRENT_LOGICAL_SUBS = 20;
+const MAX_TOTAL_SOCKETS = 24;
 const DYNAMIC_IDLE_DISCONNECT_MS = 45_000;
 const NIP11_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const AUTHOR_HYDRATE_TTL_MS = 5 * 60 * 1000;
@@ -110,6 +119,7 @@ export interface RelayQueryOptions {
   relays?: string[];
   priority?: QueryPriority;
   skipStore?: boolean;
+  forceConnect?: boolean;
 }
 
 export interface OutboxQueryOptions {
@@ -189,7 +199,7 @@ export function loadStoredRelays(): RelayConfig[] {
     for (const item of parsed) {
       if (typeof item === 'string' && /^wss?:\/\//i.test(item.trim())) {
         const clean = normalizeRelayUrl(item);
-        if (clean && !seen.has(clean)) {
+        if (clean && !DEAD_RELAY_URLS.has(clean) && !seen.has(clean)) {
           seen.add(clean);
           out.push({ url: clean, read: true, write: true });
         }
@@ -200,7 +210,7 @@ export function loadStoredRelays(): RelayConfig[] {
         /^wss?:\/\//i.test(item.url.trim())
       ) {
         const clean = normalizeRelayUrl(item.url);
-        if (clean && !seen.has(clean)) {
+        if (clean && !DEAD_RELAY_URLS.has(clean) && !seen.has(clean)) {
           seen.add(clean);
           out.push({
             url: clean,
@@ -210,7 +220,13 @@ export function loadStoredRelays(): RelayConfig[] {
         }
       }
     }
-    return out.length ? out : [...DEFAULT_RELAYS];
+    if (!out.length) return [...DEFAULT_RELAYS];
+    // Migrate legacy stored lists that had dead relays so proven defaults are included
+    const hasDamus = out.some((r) => r.url === 'wss://relay.damus.io');
+    const hasNos = out.some((r) => r.url === 'wss://nos.lol');
+    if (!hasDamus) out.unshift({ url: 'wss://relay.damus.io', read: true, write: true });
+    if (!hasNos) out.push({ url: 'wss://nos.lol', read: true, write: true });
+    return out;
   } catch {
     return [...DEFAULT_RELAYS];
   }
@@ -822,23 +838,24 @@ export class RelayPoolManager {
     ).length;
     if (openCount < MAX_TOTAL_SOCKETS) return;
 
-    // Evict idle dynamic outbox/indexer sockets first (LRU by lastActivityAt)
+    // Evict only truly idle dynamic outbox/indexer sockets (never active or queued ones)
     const dynamicCandidates = Array.from(this.dynamicRelays.entries())
       .filter(([u]) => u !== neededUrl && this.sockets.has(u))
       .map(([u, info]) => ({
         url: u,
-        activeCount: this.schedulers.get(u)?.activeSubIds.size || 0,
+        activeCount:
+          (this.schedulers.get(u)?.activeSubIds.size || 0) +
+          (this.schedulers.get(u)?.queue.length || 0),
         lastUsedAt: this.schedulers.get(u)?.lastActivityAt || info.lastUsedAt,
       }))
-      .sort((a, b) => a.activeCount - b.activeCount || a.lastUsedAt - b.lastUsedAt);
+      .filter((c) => c.activeCount === 0)
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
 
     if (dynamicCandidates.length > 0) {
       const victim = dynamicCandidates[0];
       this.disconnectRelay(victim.url);
-      if (victim.activeCount === 0) {
-        this.dynamicRelays.delete(victim.url);
-        this.syncStateMap();
-      }
+      this.dynamicRelays.delete(victim.url);
+      this.syncStateMap();
     }
   }
 
@@ -881,10 +898,10 @@ export class RelayPoolManager {
     if (changed) this.syncStateMap();
   }
 
-  async connectRelay(rawUrl: string): Promise<boolean> {
+  async connectRelay(rawUrl: string, force = false): Promise<boolean> {
     if (this.disposed || typeof WebSocket === 'undefined') return false;
     const url = normalizeRelayUrl(rawUrl) || rawUrl;
-    if (!url) return false;
+    if (!url || isWalletRelayUrl(url)) return false;
 
     const existing = this.sockets.get(url);
     if (existing && existing.readyState === WebSocket.OPEN) {
@@ -895,8 +912,22 @@ export class RelayPoolManager {
 
     const state = this.states.get(url);
     if (!state) return false;
-    if (Date.now() < state.nextRetryAt) return false;
-    if (this.nip66Enabled && state.nip66Status === 'dead' && !this.configs.some((c) => c.url === url)) {
+    if (force) {
+      state.nextRetryAt = 0;
+      state.lastError = null;
+      const sched = this.schedulers.get(url);
+      if (sched) {
+        sched.rateLimitedUntil = 0;
+        sched.tokens = sched.maxTokens;
+      }
+    }
+    if (!force && Date.now() < state.nextRetryAt) return false;
+    if (
+      !force &&
+      this.nip66Enabled &&
+      state.nip66Status === 'dead' &&
+      !this.configs.some((c) => c.url === url)
+    ) {
       return false;
     }
 
@@ -1701,16 +1732,24 @@ export class RelayPoolManager {
     return deduped;
   }
 
-  private async ensureRelaysConnected(urls: string[], waitMs = 2400): Promise<string[]> {
+  private async ensureRelaysConnected(
+    urls: string[],
+    waitMs = 2400,
+    force = false
+  ): Promise<string[]> {
     const normalized = Array.from(
-      new Set(urls.map((u) => normalizeRelayUrl(u) || '').filter(Boolean))
+      new Set(
+        urls
+          .map((u) => normalizeRelayUrl(u) || '')
+          .filter((u) => Boolean(u && !isWalletRelayUrl(u)))
+      )
     );
     const pending: Array<Promise<boolean>> = [];
     for (const u of normalized) {
       this.ensureRelayRegistered(u, isIndexerRelayUrl(u) ? 'indexer' : 'outbox');
       const ws = this.sockets.get(u);
       if (!ws || ws.readyState !== WS_OPEN) {
-        pending.push(this.connectRelay(u));
+        pending.push(this.connectRelay(u, force));
       }
     }
     if (pending.length) {
@@ -1729,7 +1768,7 @@ export class RelayPoolManager {
     filters: NostrFilter | NostrFilter[],
     onEvent: (ev: NostrEvent, relayUrl: string) => void,
     onEose?: (relayUrl: string) => void,
-    opts: SubscribeOptions = {}
+    opts: SubscribeOptions & { forceConnect?: boolean } = {}
   ): () => void {
     const filterList = Array.isArray(filters) ? filters : [filters];
     const id = 'cn-' + Math.random().toString(36).slice(2, 11);
@@ -1738,7 +1777,13 @@ export class RelayPoolManager {
     const priority = opts.priority ?? 'normal';
 
     const chosenRelays = opts.relays?.length
-      ? Array.from(new Set(opts.relays.map((u) => normalizeRelayUrl(u) || '').filter(Boolean)))
+      ? Array.from(
+          new Set(
+            opts.relays
+              .map((u) => normalizeRelayUrl(u) || '')
+              .filter((u) => Boolean(u && !isWalletRelayUrl(u)))
+          )
+        )
       : this.selectBestReadRelays(filterList, persistent ? 5 : 4);
 
     // If global logical subs exceed cap, drop lowest-priority stale non-persistent subs
@@ -1774,7 +1819,7 @@ export class RelayPoolManager {
     for (const url of chosenRelays) {
       this.ensureRelayRegistered(url, isIndexerRelayUrl(url) ? 'indexer' : 'outbox');
       const sched = this.getOrCreateScheduler(url);
-      if (sched.rateLimitedUntil > Date.now() && chosenRelays.length > 1) {
+      if (!opts.forceConnect && sched.rateLimitedUntil > Date.now() && chosenRelays.length > 1) {
         // Skip rate-limited relay when alternatives exist
         targetSet.delete(url);
         queueMicrotask(() => sub.onRelayDone?.(url, 'closed', 'Local rate-limit backoff'));
@@ -1783,7 +1828,14 @@ export class RelayPoolManager {
       this.enqueueReq(url, id, filterList, priority);
       const ws = this.sockets.get(url);
       if (!ws || ws.readyState === WS_CLOSED) {
-        void this.connectRelay(url);
+        void this.connectRelay(url, Boolean(opts.forceConnect)).then((ok) => {
+          if (!ok && !sub.persistent && this.subscriptions.has(id)) {
+            this.flushFailedSubscriptionsForRelay(
+              url,
+              this.states.get(url)?.lastError || 'Connect failed'
+            );
+          }
+        });
       }
     }
     this.drainQueues();
@@ -1804,28 +1856,42 @@ export class RelayPoolManager {
   ): Promise<NostrEvent[]> {
     const filterList = Array.isArray(filters) ? filters : [filters];
     const targetRelays = Array.from(
-      new Set(relays.map((u) => normalizeRelayUrl(u) || '').filter(Boolean))
+      new Set(
+        relays
+          .map((u) => normalizeRelayUrl(u) || '')
+          .filter((u) => Boolean(u && !isWalletRelayUrl(u)))
+      )
     );
     if (!targetRelays.length) return [];
 
-    // Deduplicate identical concurrent network queries
+    // Deduplicate identical concurrent network queries unless forceConnect retry
     const dedupeKey = canonicalQueryKey(targetRelays, filterList);
-    const existing = this.inFlightQueries.get(dedupeKey);
-    if (existing) {
-      const res = await existing;
-      if (opts.onEvent) res.forEach((ev) => opts.onEvent!(ev));
-      return res;
+    if (!opts.forceConnect) {
+      const existing = this.inFlightQueries.get(dedupeKey);
+      if (existing) {
+        const res = await existing;
+        if (opts.onEvent) res.forEach((ev) => opts.onEvent!(ev));
+        return res;
+      }
     }
 
     const promise = (async (): Promise<NostrEvent[]> => {
-      const connected = await this.ensureRelaysConnected(targetRelays, 2200);
-      const connecting = targetRelays.filter((u) => {
+      const connected = await this.ensureRelaysConnected(
+        targetRelays,
+        1400,
+        Boolean(opts.forceConnect)
+      );
+      const connectingOrPending = targetRelays.filter((u) => {
+        if (connected.includes(u)) return true;
+        const st = this.states.get(u);
         const ws = this.sockets.get(u);
-        return Boolean((ws && ws.readyState === WS_CONNECTING) || this.connectPromises.has(u));
+        if (ws && ws.readyState === WS_CONNECTING) return true;
+        if (this.connectPromises.has(u)) return true;
+        return Boolean(opts.forceConnect || !st || Date.now() >= st.nextRetryAt);
       });
-      const activeTargets = connected.length
-        ? Array.from(new Set([...connected, ...connecting]))
-        : targetRelays.slice(0, 5);
+      const activeTargets = connectingOrPending.length
+        ? Array.from(new Set([...connected, ...connectingOrPending]))
+        : targetRelays;
       if (!activeTargets.length) return [];
 
       const timeoutMs = opts.timeoutMs ?? 3800;
@@ -1865,6 +1931,7 @@ export class RelayPoolManager {
             persistent: false,
             priority: opts.priority ?? 'normal',
             skipStore: opts.skipStore,
+            forceConnect: opts.forceConnect,
             onRelayDone: (relayUrl) => {
               doneRelays.add(relayUrl);
               if (doneRelays.size >= activeTargets.length) {
@@ -1875,10 +1942,14 @@ export class RelayPoolManager {
         );
       });
     })().finally(() => {
-      this.inFlightQueries.delete(dedupeKey);
+      if (this.inFlightQueries.get(dedupeKey) === promise) {
+        this.inFlightQueries.delete(dedupeKey);
+      }
     });
 
-    this.inFlightQueries.set(dedupeKey, promise);
+    if (!opts.forceConnect) {
+      this.inFlightQueries.set(dedupeKey, promise);
+    }
     return promise;
   }
 
@@ -1936,7 +2007,7 @@ export class RelayPoolManager {
 
     const addCandidate = (url: string, bonus = 0) => {
       const clean = normalizeRelayUrl(url);
-      if (!clean || seen.has(clean) || isIndexerRelayUrl(clean)) return;
+      if (!clean || seen.has(clean) || isIndexerRelayUrl(clean) || isWalletRelayUrl(clean)) return;
       seen.add(clean);
       const rec = eventStore.getRelayStatsSync(clean);
       if (this.nip66Enabled && rec?.nip66Status === 'dead') return;
@@ -2135,13 +2206,14 @@ export class RelayPoolManager {
       since?: number;
       until?: number;
       timeoutMs?: number;
+      forceRefresh?: boolean;
       onLocal?: (bundle: ProfileBundleResult) => void;
       onEvent?: (ev: NostrEvent) => void;
     } = {}
   ): Promise<ProfileBundleResult> {
     await eventStore.ensureHydrated();
     const cleanPub = pubHex.toLowerCase();
-    const noteLimit = opts.limit ?? 25;
+    const noteLimit = opts.limit ?? 40;
 
     const buildResultFromStore = (usedRelays: string[]): ProfileBundleResult => {
       const metaEvents = eventStore.queryLocalSync({ authors: [cleanPub], kinds: [0], limit: 1 });
@@ -2163,19 +2235,18 @@ export class RelayPoolManager {
     const initialLocal = buildResultFromStore([]);
     opts.onLocal?.(initialLocal);
 
-    await this.ensureReady();
-
-    // 2. Discover author's kind:10002 if missing (quick targeted indexer check)
-    if (!eventStore.getNip65RelaysSync(cleanPub)) {
-      await this.batchResolveNip65([cleanPub], 1600);
+    if (opts.forceRefresh) {
+      this.nip65CheckedAt.delete(cleanPub);
+      this.clearRateLimitBackoff();
     }
 
-    // 3. Build targeted outbox + reliable public note relay list (never indexer-only relays)
+    // 2. Build targeted outbox + proven public note relay list immediately
+    // (don't block kind:1 on ensureReady or batchResolveNip65!)
     const outboxRelays = this.resolveWriteRelaysForAuthor(cleanPub, 3);
     const identityHints = (opts.identityRelays || [])
       .map((u) => normalizeRelayUrl(u))
-      .filter((u) => Boolean(u && !isIndexerRelayUrl(u)));
-    const homeFallbacks = this.selectBestReadRelays([{ authors: [cleanPub], kinds: [1] }], 4);
+      .filter((u) => Boolean(u && !isIndexerRelayUrl(u) && !isWalletRelayUrl(u)));
+    const homeFallbacks = this.selectBestReadRelays([{ authors: [cleanPub], kinds: [1] }], 5);
     const personal =
       this.personalRelay.enabled ? normalizeRelayUrl(this.personalRelay.url) : '';
 
@@ -2185,14 +2256,14 @@ export class RelayPoolManager {
           personal,
           ...identityHints.slice(0, 2),
           ...outboxRelays,
-          ...homeFallbacks,
           ...RELIABLE_NOTE_RELAYS,
-        ].filter(Boolean)
+          ...homeFallbacks,
+        ].filter((u) => Boolean(u && !isWalletRelayUrl(u)))
       )
-    ).slice(0, 7);
+    ).slice(0, 9);
 
     const metaRelays = Array.from(
-      new Set([...noteRelays.slice(0, 3), ...INDEXER_RELAYS.slice(0, 3)].filter(Boolean))
+      new Set([...noteRelays.slice(0, 3), ...INDEXER_RELAYS.slice(0, 4)].filter(Boolean))
     ).slice(0, 6);
 
     const noteFilter: NostrFilter = {
@@ -2203,43 +2274,68 @@ export class RelayPoolManager {
       ...(typeof opts.until === 'number' ? { until: opts.until } : {}),
     };
 
-    // Send dedicated single-filter queries so NIP-11 max_filters=1 relays never drop kind:1 notes
-    const tasks: Array<Promise<NostrEvent[]>> = [
-      this.queryOnRelays(noteRelays, noteFilter, {
-        timeoutMs: opts.timeoutMs ?? 4500,
+    const forceConnect = Boolean(opts.forceRefresh);
+    const primaryNotePromise = this.queryOnRelays(noteRelays, noteFilter, {
+      timeoutMs: opts.timeoutMs ?? 4500,
+      earlyCount: 0,
+      priority: 'high',
+      forceConnect,
+      onEvent: opts.onEvent,
+    });
+    const metaPromise = this.queryOnRelays(
+      metaRelays,
+      { authors: [cleanPub], kinds: [0, 3, 10002], limit: 8 },
+      {
+        timeoutMs: 3200,
         earlyCount: 0,
         priority: 'high',
+        forceConnect,
         onEvent: opts.onEvent,
-      }),
-      this.queryOnRelays(
-        metaRelays,
-        { authors: [cleanPub], kinds: [0, 3, 10002], limit: 8 },
-        {
-          timeoutMs: 3200,
+      }
+    );
+
+    // Discover NIP-65 relays concurrently and follow up on any newly learned author write relays
+    const nip65FollowUp = (async () => {
+      if (!eventStore.getNip65RelaysSync(cleanPub)) {
+        await this.batchResolveNip65([cleanPub], 1800);
+      }
+      const discovered = this.resolveWriteRelaysForAuthor(cleanPub, 4).filter(
+        (u) => !noteRelays.includes(u)
+      );
+      if (discovered.length) {
+        await this.queryOnRelays(discovered, noteFilter, {
+          timeoutMs: 3000,
           earlyCount: 0,
           priority: 'high',
+          forceConnect,
           onEvent: opts.onEvent,
-        }
-      ),
-    ];
+        });
+      }
+    })();
 
-    await Promise.allSettled(tasks);
+    await Promise.allSettled([primaryNotePromise, metaPromise, nip65FollowUp]);
     const resultAfterPrimary = buildResultFromStore(noteRelays);
 
-    // 4. Secondary fallback sweep across major public note relays if primary relays returned 0 notes
+    // 3. Secondary fallback sweep across any remaining reliable relays if still 0 notes
     if (resultAfterPrimary.noteEvents.length === 0 && typeof opts.until !== 'number') {
       const configuredRead = this.configs
         .filter((c) => c.read && !isIndexerRelayUrl(c.url))
         .map((c) => normalizeRelayUrl(c.url))
         .filter(Boolean);
+      const allWrites = this.resolveWriteRelaysForAuthor(cleanPub, 6);
       const fallbackRelays = Array.from(
-        new Set([...RELIABLE_NOTE_RELAYS, ...configuredRead].filter((u) => !noteRelays.includes(u)))
+        new Set(
+          [...allWrites, ...RELIABLE_NOTE_RELAYS, ...configuredRead].filter(
+            (u) => u && !noteRelays.includes(u)
+          )
+        )
       );
       const retryTargets = fallbackRelays.length ? fallbackRelays : RELIABLE_NOTE_RELAYS;
-      await this.queryOnRelays(retryTargets.slice(0, 6), noteFilter, {
+      await this.queryOnRelays(retryTargets.slice(0, 8), noteFilter, {
         timeoutMs: 3600,
         earlyCount: 0,
         priority: 'high',
+        forceConnect: true,
         onEvent: opts.onEvent,
       });
       return buildResultFromStore(Array.from(new Set([...noteRelays, ...retryTargets])));

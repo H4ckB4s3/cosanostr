@@ -497,6 +497,7 @@ export function buildShareableProfileUrl(
 // ---------- Caching ----------
 const memoryTxtCache = new Map<string, { records: string[]; ts: number }>();
 const memoryIdentityCache = new Map<string, ResolvedIdentity>();
+const bypassTxtCacheDomains = new Set<string>();
 
 export function clearResolverCaches(): void {
   memoryTxtCache.clear();
@@ -507,11 +508,83 @@ export function clearDomainCache(domainOrId: string): void {
   const clean = domainOrId.trim().toLowerCase().replace(/^https?:\/\//, '').split('/')[0];
   const domain = clean.includes('@') ? clean.split('@').pop() || clean : clean;
   memoryTxtCache.delete(domain);
+  if (domain) bypassTxtCacheDomains.add(domain);
   for (const key of Array.from(memoryIdentityCache.keys())) {
     if (key.includes(clean) || key.includes(domain)) {
       memoryIdentityCache.delete(key);
     }
   }
+}
+
+export function buildBootstrapIdentityFromSsr(opts: {
+  identifier: string;
+  npub: string;
+  txtRecords?: string[];
+}): ResolvedIdentity | null {
+  const query = String(opts.identifier || '').trim();
+  const rawNpub = String(opts.npub || '').trim().toLowerCase();
+  if (!query || !rawNpub) return null;
+
+  const hex = npubToHex(rawNpub);
+  const canonicalNpub = hex ? hexToNpub(hex) : null;
+  if (!hex || !canonicalNpub) return null;
+
+  const classified = classifyIdentifier(query);
+  const records = Array.isArray(opts.txtRecords)
+    ? opts.txtRecords.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+    : [];
+  const txtFields = parseTxtProfileFields(records);
+  const domain = classified.domain || (classified.kind === 'npub' || classified.kind === 'nprofile' || classified.kind === 'hex' ? null : classified.normalized);
+  const ensName = classified.kind === 'ens' ? domain : null;
+  const nip05 = classified.kind === 'nip05' ? classified.normalized : null;
+
+  if (domain && records.length) {
+    memoryTxtCache.set(domain.toLowerCase(), { records, ts: Date.now() });
+  }
+
+  const verificationStatus: ResolvedIdentity['verificationStatus'] =
+    classified.kind === 'ens'
+      ? 'verified_ens_txt'
+      : classified.kind === 'nip05'
+        ? 'verified_nip05'
+        : classified.kind === 'npub' || classified.kind === 'nprofile' || classified.kind === 'hex'
+          ? 'claimed_unverified'
+          : 'verified_dns_txt';
+
+  const verificationDetail =
+    verificationStatus === 'verified_ens_txt'
+      ? `Verified via ENS (${domain})`
+      : verificationStatus === 'verified_nip05'
+        ? `Verified via NIP-05 (${nip05})`
+        : verificationStatus === 'claimed_unverified'
+          ? 'Direct Nostr public key'
+          : `Verified via ${
+              classified.kind === 'hns_tld'
+                ? 'Handshake TLD'
+                : classified.kind === 'hns_sld'
+                  ? 'Handshake SLD'
+                  : 'DNS'
+            } TXT record (${domain})`;
+
+  const identity: ResolvedIdentity = {
+    query,
+    kind: classified.kind,
+    npub: canonicalNpub,
+    hex,
+    domain,
+    nip05,
+    ensName,
+    verificationStatus,
+    verificationDetail,
+    relays: [],
+    txtFields,
+    cachedAt: Date.now(),
+  };
+
+  if (records.length || verificationStatus === 'claimed_unverified') {
+    memoryIdentityCache.set(`${classified.kind}:${classified.normalized}`, identity);
+  }
+  return identity;
 }
 
 export function getCachedTxtRecords(domain: string): string[] | null {
@@ -649,6 +722,7 @@ export async function fetchTxtRecords(domainInput: string): Promise<string[]> {
   const cached = getCachedTxtRecords(domain);
   if (cached) return cached;
 
+  const noCache = bypassTxtCacheDomains.delete(domain);
   const settings = getResolverSettings();
   const dnsServers = getActiveDnsServers().map((d) => d.ip);
   const dohTemplate = getDohTemplate();
@@ -664,6 +738,7 @@ export async function fetchTxtRecords(domainInput: string): Promise<string[]> {
         fallbackDoh: settings.dohFallbackEnabled,
         doh: dohTemplate,
         dnssec: false,
+        noCache,
       }),
     });
     if (resp.ok) {

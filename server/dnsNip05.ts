@@ -32,6 +32,21 @@ export const DEFAULT_DNS_SERVERS = [
   { ip: '1.1.1.1', label: 'Cloudflare (DNS)' },
 ];
 
+const SERVER_TXT_CACHE = new Map<
+  string,
+  {
+    result: {
+      domain: string;
+      records: string[];
+      source: string;
+      dnsServer?: string;
+      dnssecStatus?: DnssecStatus;
+    };
+    ts: number;
+  }
+>();
+const SERVER_TXT_CACHE_TTL_MS = 45_000;
+
 const ENS_REGISTRY_ADDRESS = '0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e';
 const ENS_RPC_ENDPOINTS = [
   'https://ethereum-rpc.publicnode.com',
@@ -295,7 +310,7 @@ export async function resolveHostViaDnsServer(opts: {
   return { addresses: permitted, dnssecStatus, tlsaRecords };
 }
 
-async function resolveTargetAddresses(
+export async function resolveTargetAddresses(
   domain: string,
   candidateServers: string[],
   options: { port?: number; dnssec?: boolean; allowLocal?: boolean } = {}
@@ -325,25 +340,39 @@ async function resolveTargetAddresses(
   let tlsaRecords: TlsaData[] = [];
   let lastErr: Error | null = null;
 
-  for (const srv of candidateServers) {
+  const validServers = candidateServers.filter((srv) => isValidDnsEndpoint(srv));
+  for (let i = 0; i < validServers.length; i += 3) {
+    const wave = validServers.slice(i, i + 3);
     try {
-      const resolved = await resolveHostViaDnsServer({
-        domain,
-        dnsServer: srv,
-        port,
-        dnssec,
-        allowLocal,
-      });
-      addresses = resolved.addresses;
-      usedDnsServer = srv;
-      dnssecStatus = resolved.dnssecStatus;
-      tlsaRecords = resolved.tlsaRecords;
+      const winner = await Promise.any(
+        wave.map(async (srv) => {
+          const resolved = await resolveHostViaDnsServer({
+            domain,
+            dnsServer: srv,
+            port,
+            dnssec,
+            allowLocal,
+          });
+          return { srv, resolved };
+        })
+      );
+      addresses = winner.resolved.addresses;
+      usedDnsServer = winner.srv;
+      dnssecStatus = winner.resolved.dnssecStatus;
+      tlsaRecords = winner.resolved.tlsaRecords;
       lastErr = null;
       break;
-    } catch (e) {
-      lastErr = e instanceof Error ? e : new Error(String(e));
-      if (dnssec && lastErr.message.includes('DNSSEC verification failed')) {
-        throw lastErr;
+    } catch (aggErr) {
+      const errs =
+        aggErr instanceof AggregateError
+          ? aggErr.errors
+          : [aggErr];
+      for (const err of errs) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastErr = err instanceof Error ? err : new Error(msg);
+        if (dnssec && msg.includes('DNSSEC verification failed')) {
+          throw lastErr;
+        }
       }
     }
   }
@@ -836,11 +865,12 @@ export interface TxtResolveOptions {
   fallbackDoh?: boolean;
   dohTemplate?: string;
   dnssec?: boolean;
+  noCache?: boolean;
 }
 
-// Primary TXT resolution: queries straight from configured HNS/DNS/ENS IP(s) first.
-// DNSSEC is OFF by default for TXT records (user requested no DNSSEC needed for TXT),
-// and DoH is only used if fallbackDoh=true is explicitly requested.
+// Primary TXT resolution: races configured HNS/DNS/ENS IP(s) concurrently in waves
+// so an offline primary IP never adds 1.8s+ per-server latency.
+// DNSSEC is OFF by default for TXT records, and DoH is only used if fallbackDoh=true.
 export async function resolveDnsTxtServer(
   rawDomain: string,
   dnsServerList: string[] = DEFAULT_DNS_SERVERS.map((d) => d.ip),
@@ -858,33 +888,53 @@ export async function resolveDnsTxtServer(
       ? { dohTemplate: dohTemplateOrOpts, fallbackDoh: false }
       : dohTemplateOrOpts || {};
 
-  // 1. Direct UDP/TCP DNS query straight to configured HNS/DNS/ENS IP(s)
-  for (const srv of dnsServerList) {
-    if (!isValidDnsEndpoint(srv)) continue;
+  const validServers = Array.from(
+    new Set(dnsServerList.filter((srv) => isValidDnsEndpoint(srv)))
+  );
+  const cacheKey = `${domain}|${opts.dnssec ? '1' : '0'}|${validServers.slice(0, 4).join(',')}`;
+  if (!opts.noCache) {
+    const cached = SERVER_TXT_CACHE.get(cacheKey);
+    if (cached && Date.now() - cached.ts < SERVER_TXT_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  // 1. Concurrent hedged UDP/TCP DNS queries straight to configured HNS/DNS/ENS IP(s)
+  for (let i = 0; i < validServers.length; i += 4) {
+    const wave = validServers.slice(i, i + 4);
     try {
-      const res = await queryRecordsWithDnssec(
-        srv,
-        domain,
-        DNS_TYPE.TXT,
-        Boolean(opts.dnssec)
+      const hit = await Promise.any(
+        wave.map(async (srv) => {
+          const res = await queryRecordsWithDnssec(
+            srv,
+            domain,
+            DNS_TYPE.TXT,
+            Boolean(opts.dnssec),
+            { timeoutMs: 1200 }
+          );
+          if (opts.dnssec && res.dnssecStatus === 'failed') {
+            throw new Error('DNSSEC failed');
+          }
+          const records = res.records
+            .map((r) => (Array.isArray(r.value) ? r.value.join('') : ''))
+            .filter(Boolean);
+          if (!records.length) {
+            throw new Error('No TXT records');
+          }
+          return {
+            domain,
+            records,
+            source: 'dns',
+            dnsServer: srv,
+            dnssecStatus: res.dnssecStatus,
+          };
+        })
       );
-      if (opts.dnssec && res.dnssecStatus === 'failed') {
-        continue;
-      }
-      const records = res.records
-        .map((r) => (Array.isArray(r.value) ? r.value.join('') : ''))
-        .filter(Boolean);
-      if (records.length) {
-        return {
-          domain,
-          records,
-          source: 'dns',
-          dnsServer: srv,
-          dnssecStatus: res.dnssecStatus,
-        };
-      }
+      if (SERVER_TXT_CACHE.size > 400) SERVER_TXT_CACHE.clear();
+      SERVER_TXT_CACHE.set(cacheKey, { result: hit, ts: Date.now() });
+      return hit;
     } catch {
-      // Try next configured HNS/DNS/ENS IP
+      // Try next wave of configured DNS IPs
     }
   }
 
@@ -1013,17 +1063,23 @@ export async function resolveRelayServer(
       ? input.dnsServers
       : DEFAULT_DNS_SERVERS.map((d) => d.ip);
 
+  const validServers = servers.filter((srv) => isValidDnsEndpoint(srv));
   let lastError = 'Relay host resolution failed';
-  for (const srv of servers) {
-    if (!isValidDnsEndpoint(srv)) continue;
+  for (let i = 0; i < validServers.length; i += 3) {
+    const wave = validServers.slice(i, i + 3);
     try {
-      const res = await resolveHostViaDnsServer({
-        domain: host,
-        dnsServer: srv,
-        port,
-        dnssec,
-        allowLocal,
-      });
+      const winner = await Promise.any(
+        wave.map(async (srv) => {
+          const res = await resolveHostViaDnsServer({
+            domain: host,
+            dnsServer: srv,
+            port,
+            dnssec,
+            allowLocal,
+          });
+          return { srv, res };
+        })
+      );
       return {
         valid: true,
         url: parsed.toString(),
@@ -1031,33 +1087,35 @@ export async function resolveRelayServer(
         host,
         port,
         pathname,
-        addresses: res.addresses,
-        dnsServer: srv,
-        dnssecStatus: res.dnssecStatus,
-        tlsaRecords: res.tlsaRecords.map((t) => ({
+        addresses: winner.res.addresses,
+        dnsServer: winner.srv,
+        dnssecStatus: winner.res.dnssecStatus,
+        tlsaRecords: winner.res.tlsaRecords.map((t) => ({
           usage: t.usage,
           selector: t.selector,
           matchingType: t.matchingType,
           fingerprintHex: t.certData.toString('hex'),
         })),
-        _rawTlsa: res.tlsaRecords,
+        _rawTlsa: winner.res.tlsaRecords,
       };
-    } catch (e) {
-      lastError = e instanceof Error ? e.message : String(e);
-      if (dnssec && lastError.includes('DNSSEC verification failed')) {
-        return {
-          valid: false,
-          url: parsed.toString(),
-          protocol: parsed.protocol,
-          host,
-          port,
-          pathname,
-          addresses: [],
-          dnsServer: srv,
-          dnssecStatus: 'failed',
-          tlsaRecords: [],
-          error: lastError,
-        };
+    } catch (aggErr) {
+      const errs = aggErr instanceof AggregateError ? aggErr.errors : [aggErr];
+      for (const e of errs) {
+        lastError = e instanceof Error ? e.message : String(e);
+        if (dnssec && lastError.includes('DNSSEC verification failed')) {
+          return {
+            valid: false,
+            url: parsed.toString(),
+            protocol: parsed.protocol,
+            host,
+            port,
+            pathname,
+            addresses: [],
+            dnssecStatus: 'failed',
+            tlsaRecords: [],
+            error: lastError,
+          };
+        }
       }
     }
   }

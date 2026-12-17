@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bookmark,
+  ExternalLink,
   Heart,
   MessageCircle,
   Quote,
@@ -16,7 +17,7 @@ import {
   shortenNpub,
 } from '../lib/nostr/crypto.ts';
 import { sanitizeExternalHttpUrl } from '../lib/identity/resolver.ts';
-import { nativeHaptic, nativeShare } from '../lib/native/androidBridge.ts';
+import { nativeApiFetch, nativeHaptic, nativeShare } from '../lib/native/androidBridge.ts';
 import type { NostrEvent, ProfileMetadata } from '../lib/types.ts';
 
 export interface NoteCounts {
@@ -99,18 +100,21 @@ export function splitNoteContent(raw: string): {
   images: string[];
   videos: string[];
   youtube: string | null;
+  links: string[];
 } {
-  if (!raw) return { text: '', images: [], videos: [], youtube: null };
-  const urls = raw.match(/https?:\/\/[^\s]+/g);
-  if (!urls) return { text: raw, images: [], videos: [], youtube: null };
+  if (!raw) return { text: '', images: [], videos: [], youtube: null, links: [] };
+  const urls = raw.match(/https?:\/\/[^\s<>"'`]+/g);
+  if (!urls) return { text: raw, images: [], videos: [], youtube: null, links: [] };
 
   let text = raw;
   const images: string[] = [];
   const videos: string[] = [];
+  const links: string[] = [];
+  const seenLinks = new Set<string>();
   let youtube: string | null = null;
 
   for (const u of urls) {
-    const clean = u.replace(/[),.;]+$/, '');
+    const clean = u.replace(/[),.;:!?]+$/, '');
     if (!youtube) {
       const yt = extractYouTubeId(clean);
       if (yt) {
@@ -129,11 +133,170 @@ export function splitNoteContent(raw: string): {
       const safe = sanitizeExternalHttpUrl(clean);
       if (safe && images.length < 4) images.push(safe);
       text = text.replace(u, '').trim();
+      continue;
+    }
+    const safeLink = sanitizeExternalHttpUrl(clean);
+    if (safeLink && !seenLinks.has(safeLink) && links.length < 2) {
+      seenLinks.add(safeLink);
+      links.push(safeLink);
     }
   }
 
-  return { text, images, videos, youtube };
+  return { text, images, videos, youtube, links };
 }
+
+interface LinkPreviewPayload {
+  url: string;
+  hostname: string;
+  title: string;
+  description: string;
+  image: string | null;
+  siteName: string;
+  identifier?: string;
+  isCosanostrProfile?: boolean;
+}
+
+const LINK_PREVIEW_CACHE = new Map<string, LinkPreviewPayload | null>();
+const LINK_PREVIEW_INFLIGHT = new Map<string, Promise<LinkPreviewPayload | null>>();
+let activePreviewFetches = 0;
+const previewQueue: Array<() => void> = [];
+
+function schedulePreviewTask<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const run = () => {
+      activePreviewFetches += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          activePreviewFetches = Math.max(0, activePreviewFetches - 1);
+          const next = previewQueue.shift();
+          if (next) next();
+        });
+    };
+    if (activePreviewFetches < 4) {
+      run();
+    } else {
+      previewQueue.push(run);
+    }
+  });
+}
+
+function fetchLinkPreviewCached(url: string): Promise<LinkPreviewPayload | null> {
+  if (LINK_PREVIEW_CACHE.has(url)) {
+    return Promise.resolve(LINK_PREVIEW_CACHE.get(url) ?? null);
+  }
+  const existing = LINK_PREVIEW_INFLIGHT.get(url);
+  if (existing) return existing;
+
+  const p = schedulePreviewTask(async (): Promise<LinkPreviewPayload | null> => {
+    try {
+      const resp = await nativeApiFetch(
+        `/api/og/link-preview?url=${encodeURIComponent(url)}`
+      );
+      if (!resp.ok) {
+        LINK_PREVIEW_CACHE.set(url, null);
+        return null;
+      }
+      const data = (await resp.json()) as LinkPreviewPayload;
+      if (!data || (!data.title && !data.image && !data.description)) {
+        LINK_PREVIEW_CACHE.set(url, null);
+        return null;
+      }
+      LINK_PREVIEW_CACHE.set(url, data);
+      return data;
+    } catch {
+      LINK_PREVIEW_CACHE.set(url, null);
+      return null;
+    } finally {
+      LINK_PREVIEW_INFLIGHT.delete(url);
+    }
+  });
+
+  LINK_PREVIEW_INFLIGHT.set(url, p);
+  return p;
+}
+
+function safePreviewImageSrc(raw: string | null | undefined): string {
+  if (!raw) return '';
+  if (raw.startsWith('/api/og/')) return raw;
+  return sanitizeExternalHttpUrl(raw);
+}
+
+const LinkPreviewCard: React.FC<{
+  url: string;
+}> = ({ url }) => {
+  const [preview, setPreview] = useState<LinkPreviewPayload | null | undefined>(() =>
+    LINK_PREVIEW_CACHE.has(url) ? LINK_PREVIEW_CACHE.get(url) : undefined
+  );
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+    if (LINK_PREVIEW_CACHE.has(url)) {
+      setPreview(LINK_PREVIEW_CACHE.get(url) ?? null);
+      return;
+    }
+    let cancelled = false;
+    void fetchLinkPreviewCached(url).then((res) => {
+      if (!cancelled) setPreview(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [url]);
+
+  if (!preview) return null;
+
+  const imgSrc = !imgFailed ? safePreviewImageSrc(preview.image) : '';
+  const safeHref = sanitizeExternalHttpUrl(preview.url || url) || url;
+  const domainLabel = preview.siteName || preview.hostname;
+  const isNpubDesc = /^npub1[a-z0-9]+$/i.test((preview.description || '').trim());
+
+  return (
+    <a
+      href={safeHref}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => e.stopPropagation()}
+      className="mt-2.5 block rounded-2xl overflow-hidden border border-[var(--border)] bg-[var(--bg-secondary)]/60 hover:bg-[var(--bg-hover)]/70 transition-colors"
+    >
+      {imgSrc && (
+        <div className="w-full bg-[var(--bg)] border-b border-[var(--border)] overflow-hidden">
+          <img
+            src={imgSrc}
+            alt={preview.title || domainLabel}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
+            className="w-full max-h-64 object-cover"
+          />
+        </div>
+      )}
+      <div className="px-3.5 py-2.5 space-y-1">
+        <div className="flex items-center justify-between gap-2 text-[11px] font-mono-tabular text-[var(--text-secondary)]">
+          <span className="truncate">{domainLabel}</span>
+          <ExternalLink className="w-3 h-3 shrink-0 opacity-70" />
+        </div>
+        {preview.title && (
+          <div className="text-sm font-semibold text-[var(--text)] leading-snug line-clamp-2">
+            {preview.title}
+          </div>
+        )}
+        {preview.description && (
+          <div
+            className={
+              isNpubDesc || preview.isCosanostrProfile
+                ? 'text-xs font-mono-tabular text-[var(--text-secondary)] leading-relaxed break-all'
+                : 'text-xs text-[var(--text-secondary)] leading-relaxed line-clamp-2'
+            }
+          >
+            {preview.description}
+          </div>
+        )}
+      </div>
+    </a>
+  );
+};
 
 function formatRelativeTime(unixSec: number): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
@@ -176,7 +339,7 @@ export const NoteCard: React.FC<NoteCardProps> = ({
     ? sanitizeExternalHttpUrl(authorMeta.picture)
     : '';
 
-  const { text, images, videos, youtube } = splitNoteContent(event.content || '');
+  const { text, images, videos, youtube, links } = splitNoteContent(event.content || '');
   const isReply = event.tags.some((t) => t[0] === 'e');
 
   const renderRichText = (input: string) => {
@@ -395,6 +558,10 @@ export const NoteCard: React.FC<NoteCardProps> = ({
               >
                 <video src={src} controls preload="metadata" className="w-full max-h-[420px]" />
               </div>
+            ))}
+
+            {links.map((linkUrl) => (
+              <LinkPreviewCard key={linkUrl} url={linkUrl} />
             ))}
           </>
         )}

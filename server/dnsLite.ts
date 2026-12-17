@@ -726,7 +726,8 @@ export async function queryRecordsWithDnssec(
   dnsEndpoint: string,
   rawDomain: string,
   qtype: number,
-  checkDnssec: boolean
+  checkDnssec: boolean,
+  opts: { timeoutMs?: number } = {}
 ): Promise<{
   records: DecodedRecord[];
   dnssecStatus: DnssecStatus;
@@ -739,6 +740,7 @@ export async function queryRecordsWithDnssec(
   for (let hop = 0; hop < 4; hop++) {
     const pkt = await queryDnsRaw(dnsEndpoint, currentName, qtype, {
       dnssecOk: checkDnssec,
+      timeoutMs: opts.timeoutMs,
     });
     lastPacket = pkt;
 

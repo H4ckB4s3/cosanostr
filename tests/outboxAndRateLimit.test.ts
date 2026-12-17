@@ -5,6 +5,7 @@ import {
   eventStore,
   matchesNostrFilter,
   normalizeRelayUrl,
+  parseNip65Tags,
   parseNip10050DmRelays,
 } from '../src/lib/nostr/eventStore.ts';
 import { applyNip66Events, parseNip66Event } from '../src/lib/nostr/nip66.ts';
@@ -399,4 +400,77 @@ test('RelayPoolManager resolves queryOnRelays immediately when a relay socket dr
     await eventStore.clearAll();
   }
 });
+
+test('parseNip65Tags filters NWC wallet URLs and queryProfileBundle collects notes when one relay returns empty EOSE', async () => {
+  await eventStore.clearAll();
+  const kp = generateKeyPair();
+  const signer = ActiveSigner.fromPrivHex(kp.privHex);
+
+  const nip65WithNwc = await signer.signEvent({
+    kind: 10002,
+    created_at: 4000,
+    tags: [
+      ['r', 'wss://nwc.primal.net/ayvjleilmx0al7j2pqt24qed1z7a8s'],
+      ['r', 'wss://relay.damus.io', 'write'],
+    ],
+    content: '',
+  });
+  const authorNote = await signer.signEvent({
+    kind: 1,
+    created_at: 4100,
+    tags: [],
+    content: 'Author profile note recovered cleanly',
+  });
+
+  const parsedRelays = parseNip65Tags(nip65WithNwc);
+  assert.deepEqual(parsedRelays, [
+    { url: 'wss://relay.damus.io', read: false, write: true },
+  ]);
+
+  const originalWs = globalThis.WebSocket;
+  (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket =
+    MockRelaySocket as unknown as typeof WebSocket;
+
+  const pool = new RelayPoolManager([
+    { url: 'wss://empty-fast.example', read: true, write: true },
+    { url: 'wss://has-notes.example', read: true, write: true },
+  ]);
+
+  try {
+    MockRelaySocket.instances = [];
+    MockRelaySocket.onCloseSub = null;
+    MockRelaySocket.onReq = (ws, subId, filters) => {
+      const f = (filters[0] || {}) as { kinds?: number[] };
+      if (ws.url === 'wss://empty-fast.example') {
+        // Fast empty EOSE
+        queueMicrotask(() => ws.emitServerMessage(['EOSE', subId]));
+      } else if (ws.url === 'wss://has-notes.example') {
+        setTimeout(() => {
+          if (f.kinds?.includes(1)) {
+            ws.emitServerMessage(['EVENT', subId, authorNote]);
+          }
+          ws.emitServerMessage(['EOSE', subId]);
+        }, 35);
+      } else {
+        queueMicrotask(() => ws.emitServerMessage(['EOSE', subId]));
+      }
+    };
+
+    const bundle = await pool.queryProfileBundle(kp.pubHex, {
+      limit: 20,
+      timeoutMs: 1200,
+      forceRefresh: true,
+    });
+    assert.equal(bundle.noteEvents.length, 1);
+    assert.equal(bundle.noteEvents[0].id, authorNote.id);
+  } finally {
+    MockRelaySocket.onReq = null;
+    MockRelaySocket.onCloseSub = null;
+    pool.dispose();
+    signer.destroy();
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWs;
+    await eventStore.clearAll();
+  }
+});
+
 

@@ -20,6 +20,7 @@ import {
   ActiveSigner,
   hexToNpub,
   shortenNpub,
+  verifyNostrEvent,
 } from '../lib/nostr/crypto.ts';
 import {
   buildShareableProfileUrl,
@@ -29,7 +30,13 @@ import {
   sanitizeExternalHttpUrl,
   saveVerifiedIdentity,
 } from '../lib/identity/resolver.ts';
-import { isNativeAndroid, nativeHaptic, nativeOpenExternal, nativeShare } from '../lib/native/androidBridge.ts';
+import {
+  isNativeAndroid,
+  nativeApiFetch,
+  nativeHaptic,
+  nativeOpenExternal,
+  nativeShare,
+} from '../lib/native/androidBridge.ts';
 import { eventStore } from '../lib/nostr/eventStore.ts';
 import { relayPool } from '../lib/nostr/relays.ts';
 import { checkLightningAddressRemote } from '../lib/nostr/wallet.ts';
@@ -46,6 +53,55 @@ export function formatLightningAddressShort(raw: string, maxChars = 13): string 
   const trimmed = String(raw || '').trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}...`;
+}
+
+async function fetchVerifiedAuthorNotesFromServer(
+  targetHex: string,
+  opts: {
+    limit?: number;
+    until?: number;
+    extraRelays?: string[];
+    refresh?: boolean;
+  } = {}
+): Promise<NostrEvent[]> {
+  try {
+    const qs = new URLSearchParams({
+      pubkey: targetHex,
+      limit: String(opts.limit ?? 40),
+    });
+    if (typeof opts.until === 'number' && Number.isFinite(opts.until) && opts.until > 0) {
+      qs.set('until', String(Math.floor(opts.until)));
+    }
+    const relayList = [
+      ...(opts.extraRelays || []),
+      ...relayPool.resolveWriteRelaysForAuthor(targetHex, 4),
+    ].filter(Boolean);
+    if (relayList.length) {
+      qs.set('relays', Array.from(new Set(relayList)).slice(0, 6).join(','));
+    }
+    if (opts.refresh) {
+      qs.set('refresh', '1');
+    }
+    const res = await nativeApiFetch(`/api/nostr/author-notes?${qs.toString()}`);
+    if (!res.ok) return [];
+    const data = (await res.json()) as { events?: unknown[] };
+    const list = Array.isArray(data?.events) ? data.events : [];
+    const verified = list.filter(
+      (ev): ev is NostrEvent =>
+        Boolean(ev) &&
+        typeof ev === 'object' &&
+        (ev as NostrEvent).kind === 1 &&
+        typeof (ev as NostrEvent).pubkey === 'string' &&
+        (ev as NostrEvent).pubkey.toLowerCase() === targetHex &&
+        verifyNostrEvent(ev)
+    );
+    if (verified.length) {
+      eventStore.putEvents(verified, undefined, true);
+    }
+    return verified;
+  } catch {
+    return [];
+  }
 }
 
 export function isReplyNote(ev: Pick<NostrEvent, 'tags'>): boolean {
@@ -352,21 +408,63 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setRealFollowingHexes(Array.from(new Set(pTags)));
     };
 
+    let wsFoundNotes = cachedNotes.length > 0;
+    let fallbackStarted = false;
+    let fallbackPromise: Promise<void> | null = null;
+
+    const triggerServerFallback = (forceBypassCache: boolean) => {
+      if (fallbackStarted || cancelled) return fallbackPromise || Promise.resolve();
+      fallbackStarted = true;
+      fallbackPromise = fetchVerifiedAuthorNotesFromServer(targetHex, {
+        limit: 40,
+        extraRelays: identity.relays,
+        refresh: forceBypassCache,
+      }).then((serverNotes) => {
+        if (cancelled || !serverNotes.length) return;
+        setNotes((prev) => {
+          const byId = new Map<string, NostrEvent>();
+          for (const p of prev) byId.set(p.id, p);
+          for (const s of serverNotes) byId.set(s.id, s);
+          return Array.from(byId.values()).sort((a, b) => b.created_at - a.created_at);
+        });
+      });
+      return fallbackPromise;
+    };
+
+    // On Retry, or if WebSocket relays haven't yielded any notes after 1.5s, assist via server fallback
+    const fallbackTimer =
+      refreshSeq > 0
+        ? null
+        : setTimeout(() => {
+            if (!wsFoundNotes) {
+              void triggerServerFallback(false);
+            }
+          }, 1500);
+
+    if (refreshSeq > 0) {
+      void triggerServerFallback(true);
+    }
+
     // 1. Outbox-routed bundled profile + notes query (merges kind 0, 3, 10002 + kind 1)
     void relayPool
       .queryProfileBundle(targetHex, {
         identityRelays: identity.relays,
         limit: 40,
         timeoutMs: 4200,
+        forceRefresh: refreshSeq > 0,
         onLocal: (local) => {
           if (cancelled) return;
           if (local.metaEvent) void applyMetaEvent(local.metaEvent);
           if (local.contactEvent) applyContactEvent(local.contactEvent);
-          if (local.noteEvents.length) setNotes(local.noteEvents);
+          if (local.noteEvents.length) {
+            wsFoundNotes = true;
+            setNotes(local.noteEvents);
+          }
         },
         onEvent: (ev) => {
           if (cancelled) return;
           if (ev.kind === 1) {
+            wsFoundNotes = true;
             setNotes((prev) => {
               if (prev.some((p) => p.id === ev.id)) return prev;
               return [...prev, ev].sort((a, b) => b.created_at - a.created_at);
@@ -378,20 +476,24 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           }
         },
       })
-      .then((bundle) => {
+      .then(async (bundle) => {
         if (cancelled) return;
         if (bundle.metaEvent) void applyMetaEvent(bundle.metaEvent);
         if (bundle.contactEvent) applyContactEvent(bundle.contactEvent);
         if (bundle.noteEvents.length) {
+          wsFoundNotes = true;
           setNotes((prev) => {
             const byId = new Map<string, NostrEvent>();
             for (const p of prev) byId.set(p.id, p);
             for (const n of bundle.noteEvents) byId.set(n.id, n);
             return Array.from(byId.values()).sort((a, b) => b.created_at - a.created_at);
           });
+        } else {
+          await triggerServerFallback(refreshSeq > 0);
         }
       })
       .finally(() => {
+        if (fallbackTimer) clearTimeout(fallbackTimer);
         if (!cancelled) setLoadingNotes(false);
       });
 
@@ -443,6 +545,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     return () => {
       cancelled = true;
+      if (fallbackTimer) clearTimeout(fallbackTimer);
       clearTimeout(followerTimer);
     };
   }, [identity.hex, profileCache, refreshSeq]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -455,7 +558,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setLoadingOlder(true);
     try {
       const targetHex = identity.hex.toLowerCase();
-      const res = await relayPool.queryOutbox({
+      let res = await relayPool.queryOutbox({
         authors: [targetHex],
         kinds: [1],
         until: oldestTs,
@@ -464,7 +567,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         extraRelays: identity.relays,
       });
       const existingIds = new Set(notes.map((n) => n.id));
-      const added = res.filter((ev) => !existingIds.has(ev.id));
+      let added = res.filter((ev) => !existingIds.has(ev.id));
+      if (!added.length) {
+        const srvOlder = await fetchVerifiedAuthorNotesFromServer(targetHex, {
+          limit: 30,
+          until: oldestTs,
+          extraRelays: identity.relays,
+        });
+        added = srvOlder.filter((ev) => !existingIds.has(ev.id));
+        if (srvOlder.length) res = srvOlder;
+      }
       if (!added.length) {
         setHasMoreOlder(false);
       } else {

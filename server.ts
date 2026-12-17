@@ -18,6 +18,8 @@ import {
   resolveNip05Server,
   resolveRelayServer,
 } from './server/dnsNip05.ts';
+import { fetchLinkPreviewServer } from './server/linkPreview.ts';
+import { fetchAuthorNotesServer } from './server/nostrNotes.ts';
 import {
   renderDefaultOgPng,
   renderPassportOgPng,
@@ -26,7 +28,7 @@ import {
 import {
   injectSeoAndOgHtml,
   isAssetOrInternalPath,
-  quickLookupNpubForOg,
+  quickLookupProfileForOg,
   resolveEntryDescriptor,
   sanitizeOgIdentifier,
 } from './server/seoOg.ts';
@@ -100,10 +102,12 @@ async function startServer() {
       const doh = typeof req.body?.doh === 'string' ? req.body.doh : undefined;
       const fallbackDoh = Boolean(req.body?.fallbackDoh);
       const dnssec = Boolean(req.body?.dnssec);
+      const noCache = Boolean(req.body?.noCache);
       const result = await resolveDnsTxtServer(domain, dnsServers, {
         dohTemplate: doh,
         fallbackDoh,
         dnssec,
+        noCache,
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
@@ -124,6 +128,7 @@ async function startServer() {
       const result = await resolveDnsTxtServer(domain, dnsServers, {
         fallbackDoh: req.query.fallbackDoh === '1',
         dnssec: req.query.dnssec === '1',
+        noCache: req.query.noCache === '1',
       });
       res.setHeader('Cache-Control', 'no-store');
       res.json(result);
@@ -369,7 +374,8 @@ async function startServer() {
         typeof req.query.name === 'string' ? req.query.name.trim().slice(0, 48) : null;
 
       const resolvedNpub =
-        explicitNpub || (await quickLookupNpubForOg(cleanId, 800).catch(() => null));
+        explicitNpub ||
+        ((await quickLookupProfileForOg(cleanId, 800).catch(() => null))?.npub ?? null);
 
       const baseHost = (process.env.SEO_CANONICAL_ORIGIN || 'https://cosanostr')
         .replace(/\/+$/, '')
@@ -400,6 +406,53 @@ async function startServer() {
 
   app.get('/api/og/passport.png', (req, res) => void handlePassportOg(req, res));
   app.get('/og/passport/:id.png', (req, res) => void handlePassportOg(req, res));
+
+  // OpenGraph social link preview fetcher for URLs embedded in Nostr notes
+  app.get('/api/og/link-preview', async (req, res) => {
+    try {
+      const targetUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+      if (!targetUrl) {
+        res.status(400).json({ error: 'Missing url query parameter' });
+        return;
+      }
+      const preview = await fetchLinkPreviewServer(targetUrl);
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=1800');
+      res.json(preview);
+    } catch (e) {
+      res.status(400).json({
+        error: e instanceof Error ? e.message : 'Failed to fetch link preview',
+      });
+    }
+  });
+
+  // Server-assisted verified Kind 1 author notes fallback
+  app.get('/api/nostr/author-notes', async (req, res) => {
+    try {
+      const pubkey = typeof req.query.pubkey === 'string' ? req.query.pubkey.trim() : '';
+      const limit = Number(req.query.limit || 40);
+      const untilRaw = req.query.until ? Number(req.query.until) : undefined;
+      const relaysParam = typeof req.query.relays === 'string' ? req.query.relays : '';
+      const extraRelays = relaysParam
+        ? relaysParam.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const bypassCache = req.query.refresh === '1';
+
+      const events = await fetchAuthorNotesServer({
+        pubhex: pubkey,
+        extraRelays,
+        limit,
+        until: untilRaw,
+        bypassCache,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ events });
+    } catch (e) {
+      res.status(400).json({
+        events: [],
+        error: e instanceof Error ? e.message : 'Failed to fetch author notes',
+      });
+    }
+  });
 
   // Robots & Sitemap for search engine crawlers
   app.get('/robots.txt', (req, res) => {
@@ -448,6 +501,10 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
+  // Keep Node HTTP keep-alive longer than Nginx upstream keepalive (default 60s)
+  // to prevent premature upstream resets / DANE proxy connect timeouts.
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
 
   const prepareEntryHtml = async (
     req: express.Request,
@@ -471,17 +528,21 @@ async function startServer() {
           ? 'tld.html'
           : 'index.html';
 
-    const [rawHtml, resolvedNpub] = await Promise.all([
+    const [rawHtml, profileLookup] = await Promise.all([
       readTemplate(templateFile),
       descriptor.identifier
-        ? quickLookupNpubForOg(descriptor.identifier, 750).catch(() => null)
-        : Promise.resolve(null),
+        ? quickLookupProfileForOg(descriptor.identifier, 650).catch(() => ({
+            npub: null,
+            records: [] as string[],
+          }))
+        : Promise.resolve({ npub: null, records: [] as string[] }),
     ]);
 
     return injectSeoAndOgHtml(rawHtml, {
       origin: getRequestOrigin(req),
       descriptor,
-      npub: resolvedNpub,
+      npub: profileLookup.npub,
+      txtRecords: profileLookup.records,
       siteTitle: process.env.SEO_SITE_TITLE,
       siteDescription: process.env.SEO_SITE_DESCRIPTION,
     });
