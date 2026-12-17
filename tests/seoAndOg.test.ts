@@ -14,6 +14,10 @@ import {
   resolveFollowParams,
 } from '../src/components/ProfileView.tsx';
 import {
+  buildQrPrimaryOptions,
+  formatQrProfileDomain,
+} from '../src/components/Modals.tsx';
+import {
   buildPassportOgImagePath,
   DEFAULT_SEO_SETTINGS,
   normalizeCanonicalOrigin,
@@ -304,4 +308,48 @@ test('SEO helpers normalize origin and build passport OG image URLs', () => {
     buildPassportOgImagePath({ identifier: 'domain.com', mode: 'sld' }),
     '/api/og/passport.png?id=domain.com&type=sld'
   );
+});
+
+test('QrShareModal builds Profile (without https://), Web, Npub, and optional NIP-05 toggles', () => {
+  assert.equal(formatQrProfileDomain('https://hnstld.cosanostr/'), 'hnstld');
+  assert.equal(formatQrProfileDomain('https://domain.com/'), 'domain.com');
+  assert.equal(formatQrProfileDomain('hnstld'), 'hnstld');
+
+  const withDomain = buildQrPrimaryOptions({
+    domain: 'hnstld',
+    ensName: null,
+    nip05: 'alice@hnstld',
+    npub: 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+    shareUrl: 'https://hnstld.cosanostr',
+  });
+  assert.deepEqual(withDomain, [
+    { id: 'profile', label: 'Profile', value: 'hnstld' },
+    { id: 'web', label: 'Web', value: 'https://hnstld.cosanostr' },
+    {
+      id: 'npub',
+      label: 'Npub',
+      value: 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+    },
+    { id: 'nip05', label: 'NIP-05', value: 'alice@hnstld' },
+  ]);
+
+  const npubOnly = buildQrPrimaryOptions({
+    domain: null,
+    ensName: null,
+    nip05: null,
+    npub: 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+    shareUrl: 'https://cosanostr/npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+  });
+  assert.deepEqual(npubOnly, [
+    {
+      id: 'web',
+      label: 'Web',
+      value: 'https://cosanostr/npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+    },
+    {
+      id: 'npub',
+      label: 'Npub',
+      value: 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj',
+    },
+  ]);
 });

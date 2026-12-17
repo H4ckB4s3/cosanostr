@@ -49,7 +49,6 @@ import {
   buildShareableProfileUrl,
   sanitizeExternalHttpUrl,
 } from '../lib/identity/resolver.ts';
-import { buildPassportOgImagePath } from '../lib/seo.ts';
 import {
   copyText,
   downloadTextFile,
@@ -904,6 +903,49 @@ interface QrShareModalProps {
   onCopy: (value: string) => void;
 }
 
+export function formatQrProfileDomain(raw?: string | null): string {
+  let clean = String(raw || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '');
+  if (clean.toLowerCase().endsWith('.cosanostr') && clean.length > '.cosanostr'.length) {
+    clean = clean.slice(0, -'.cosanostr'.length);
+  }
+  return clean;
+}
+
+export function buildQrPrimaryOptions(opts: {
+  domain?: string | null;
+  ensName?: string | null;
+  nip05?: string | null;
+  npub: string;
+  shareUrl: string;
+}): Array<{ id: string; label: string; value: string }> {
+  const list: Array<{ id: string; label: string; value: string }> = [];
+  const profileDomain = formatQrProfileDomain(opts.domain || opts.ensName);
+  if (profileDomain) {
+    list.push({
+      id: 'profile',
+      label: 'Profile',
+      value: profileDomain,
+    });
+  }
+  if (opts.shareUrl) {
+    list.push({
+      id: 'web',
+      label: 'Web',
+      value: opts.shareUrl,
+    });
+  }
+  if (opts.npub) {
+    list.push({ id: 'npub', label: 'Npub', value: opts.npub });
+  }
+  if (opts.nip05) {
+    list.push({ id: 'nip05', label: 'NIP-05', value: opts.nip05 });
+  }
+  return list;
+}
+
 export const QrShareModal: React.FC<QrShareModalProps> = ({
   open,
   onClose,
@@ -939,29 +981,6 @@ export const QrShareModal: React.FC<QrShareModalProps> = ({
     [canonicalOrigin, domain, ensName, nip05, npub]
   );
 
-  const passportId = domain || ensName || nip05 || npub || 'cosanostr';
-  const passportMode: 'tld' | 'sld' | 'ens' | 'nip05' | 'npub' =
-    domain && !domain.includes('.')
-      ? 'tld'
-      : ensName || domain?.endsWith('.eth')
-        ? 'ens'
-        : domain
-          ? 'sld'
-          : nip05
-            ? 'nip05'
-            : 'npub';
-
-  const passportImagePath = useMemo(
-    () =>
-      buildPassportOgImagePath({
-        identifier: passportId,
-        mode: passportMode,
-        npub: npub || null,
-        name: name || null,
-      }),
-    [name, npub, passportId, passportMode]
-  );
-
   const options = useMemo(() => {
     const list: Array<{
       id: string;
@@ -969,25 +988,16 @@ export const QrShareModal: React.FC<QrShareModalProps> = ({
       label: string;
       iconKey?: string;
       value: string;
-    }> = [];
-
-    if (domain) {
-      list.push({
-        id: 'domain',
-        kind: 'primary',
-        label: 'Web Link',
-        value: shareUrl,
-      });
-    }
-    if (npub) {
-      list.push({ id: 'npub', kind: 'primary', label: 'Npub', value: npub });
-    }
-    if (nip05) {
-      list.push({ id: 'nip05', kind: 'primary', label: 'NIP-05', value: nip05 });
-    }
-    if (ensName) {
-      list.push({ id: 'ens', kind: 'primary', label: 'ENS', value: ensName });
-    }
+    }> = buildQrPrimaryOptions({
+      domain,
+      ensName,
+      nip05,
+      npub,
+      shareUrl,
+    }).map((p) => ({
+      ...p,
+      kind: 'primary' as const,
+    }));
 
     if (txtFields) {
       for (const s of txtFields.socials) {
@@ -1012,16 +1022,16 @@ export const QrShareModal: React.FC<QrShareModalProps> = ({
     return list;
   }, [domain, ensName, nip05, npub, shareUrl, txtFields]);
 
-  const [shareTab, setShareTab] = useState<'qr' | 'passport'>('qr');
   const [selectedId, setSelectedId] = useState<string>('npub');
   const [svgMarkup, setSvgMarkup] = useState<string>('');
 
   useEffect(() => {
     if (open) {
-      setShareTab('qr');
-      const hasDomain = options.some((o) => o.id === 'domain');
+      const hasProfile = options.some((o) => o.id === 'profile');
       const hasNpub = options.some((o) => o.id === 'npub');
-      setSelectedId(hasDomain ? 'domain' : hasNpub ? 'npub' : options[0]?.id || 'npub');
+      setSelectedId(
+        hasProfile ? 'profile' : hasNpub ? 'npub' : options[0]?.id || 'web'
+      );
     }
   }, [open, options]);
 
@@ -1083,145 +1093,85 @@ export const QrShareModal: React.FC<QrShareModalProps> = ({
           <div className="text-lg font-bold mt-2.5 text-[var(--text)]">{name}</div>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--bg-secondary)] border border-[var(--border)] mb-3">
-          <button
-            type="button"
-            onClick={() => setShareTab('qr')}
-            className={`px-3.5 py-1 rounded-full text-xs font-semibold cursor-pointer transition-colors ${
-              shareTab === 'qr'
-                ? 'bg-[var(--accent)] text-white'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-            }`}
-          >
-            QR Code
-          </button>
-          <button
-            type="button"
-            onClick={() => setShareTab('passport')}
-            className={`px-3.5 py-1 rounded-full text-xs font-semibold cursor-pointer transition-colors ${
-              shareTab === 'passport'
-                ? 'bg-[var(--accent)] text-white'
-                : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-            }`}
-          >
-            OG Passport
-          </button>
+        <div className="block">
+          <div className="inline-flex items-center flex-wrap justify-center gap-1 p-1 rounded-full bg-[var(--bg-secondary)] border border-[var(--border)] mb-4">
+            {primaries.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setSelectedId(p.id)}
+                className={`px-4 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  activeOpt?.id === p.id
+                    ? 'bg-[var(--accent)] text-white'
+                    : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {shareTab === 'qr' ? (
-          <>
-            <div className="block">
-              <div className="inline-flex items-center gap-1 p-1 rounded-full bg-[var(--bg-secondary)] border border-[var(--border)] mb-4">
-                {primaries.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setSelectedId(p.id)}
-                    className={`px-4 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-colors ${
-                      activeOpt?.id === p.id
-                        ? 'bg-[var(--accent)] text-white'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
+        <div className="mx-auto w-fit p-3.5 rounded-2xl bg-white shadow-md mb-4">
+          {svgMarkup ? (
+            <div
+              className="w-[210px] h-[210px] [&>svg]:w-full [&>svg]:h-full"
+              dangerouslySetInnerHTML={{ __html: svgMarkup }}
+            />
+          ) : (
+            <div className="w-[210px] h-[210px] flex items-center justify-center text-xs text-slate-500">
+              Generating QR…
             </div>
+          )}
+        </div>
 
-            <div className="mx-auto w-fit p-3.5 rounded-2xl bg-white shadow-md mb-4">
-              {svgMarkup ? (
-                <div
-                  className="w-[210px] h-[210px] [&>svg]:w-full [&>svg]:h-full"
-                  dangerouslySetInnerHTML={{ __html: svgMarkup }}
-                />
-              ) : (
-                <div className="w-[210px] h-[210px] flex items-center justify-center text-xs text-slate-500">
-                  Generating QR…
-                </div>
-              )}
-            </div>
-
-            {socials.length > 0 && (
-              <div className="flex items-center justify-center gap-2 flex-wrap my-2">
-                {socials.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => setSelectedId(s.id)}
-                    title={s.label}
-                    className={`w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer transition-all ${
-                      activeOpt?.id === s.id
-                        ? 'bg-[var(--accent)] border-[var(--accent)] text-white -translate-y-0.5'
-                        : 'bg-[var(--bg-secondary)] border-[var(--border)] text-[var(--text)] hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    <BrandIcon name={s.iconKey || 'url'} size={18} />
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {wallets.length > 0 && (
-              <div className="flex items-center justify-center gap-2 flex-wrap my-2">
-                {wallets.map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    onClick={() => setSelectedId(w.id)}
-                    title={w.label}
-                    className={`w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer transition-all ${
-                      activeOpt?.id === w.id
-                        ? 'bg-[var(--accent)] border-[var(--accent)] text-white -translate-y-0.5'
-                        : 'bg-[var(--bg-secondary)] border-[var(--border)] text-[var(--text)] hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    <BrandIcon name={w.iconKey || 'btc'} size={18} />
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => activeOpt?.value && onCopy(activeOpt.value)}
-              className="w-full mt-3 px-3.5 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] hover:border-[var(--accent)] font-mono-tabular text-xs text-[var(--text)] break-all cursor-pointer transition-colors"
-            >
-              {activeOpt?.value || '—'}
-            </button>
-          </>
-        ) : (
-          <div className="space-y-3 text-left">
-            <div className="rounded-2xl overflow-hidden border border-[var(--border)] bg-[#0a0c10]">
-              <img
-                src={passportImagePath}
-                alt={`${passportId} Nostr OG Passport`}
-                className="w-full h-auto block"
-              />
-            </div>
-            <div className="text-[11px] text-[var(--text-secondary)]">
-              Social preview card served automatically when sharing <span className="font-mono-tabular text-[var(--text)]">{shareUrl}</span>.
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
+        {socials.length > 0 && (
+          <div className="flex items-center justify-center gap-2 flex-wrap my-2">
+            {socials.map((s) => (
               <button
+                key={s.id}
                 type="button"
-                onClick={() => onCopy(shareUrl)}
-                className="flex-1 min-w-[140px] px-3.5 py-2 rounded-full bg-[var(--accent)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                onClick={() => setSelectedId(s.id)}
+                title={s.label}
+                className={`w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer transition-all ${
+                  activeOpt?.id === s.id
+                    ? 'bg-[var(--accent)] border-[var(--accent)] text-white -translate-y-0.5'
+                    : 'bg-[var(--bg-secondary)] border-[var(--border)] text-[var(--text)] hover:bg-[var(--bg-hover)]'
+                }`}
               >
-                <Copy className="w-3.5 h-3.5" />
-                Copy Share Link
+                <BrandIcon name={s.iconKey || 'url'} size={18} />
               </button>
-              <a
-                href={passportImagePath}
-                download={`${passportId}-cosanostr-passport.png`}
-                className="px-3.5 py-2 rounded-full border border-[var(--border)] text-xs font-semibold hover:bg-[var(--bg-hover)] inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Save PNG
-              </a>
-            </div>
+            ))}
           </div>
         )}
+
+        {wallets.length > 0 && (
+          <div className="flex items-center justify-center gap-2 flex-wrap my-2">
+            {wallets.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => setSelectedId(w.id)}
+                title={w.label}
+                className={`w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer transition-all ${
+                  activeOpt?.id === w.id
+                    ? 'bg-[var(--accent)] border-[var(--accent)] text-white -translate-y-0.5'
+                    : 'bg-[var(--bg-secondary)] border-[var(--border)] text-[var(--text)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <BrandIcon name={w.iconKey || 'btc'} size={18} />
+              </button>
+            ))}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => activeOpt?.value && onCopy(activeOpt.value)}
+          className="w-full mt-3 px-3.5 py-2.5 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] hover:border-[var(--accent)] font-mono-tabular text-xs text-[var(--text)] break-all cursor-pointer transition-colors"
+        >
+          {activeOpt?.value || '—'}
+        </button>
       </div>
     </div>
   );
