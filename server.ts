@@ -18,6 +18,7 @@ import {
   resolveNip05Server,
   resolveRelayServer,
 } from './server/dnsNip05.ts';
+import { registerAuthSessionRoutes } from './server/authSession.ts';
 import { fetchLinkPreviewServer } from './server/linkPreview.ts';
 import { fetchAuthorNotesServer } from './server/nostrNotes.ts';
 import {
@@ -63,8 +64,9 @@ const PORT = resolveListenPort();
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16kb' }));
+  app.use(express.json({ limit: '64kb' }));
 
   // Basic security headers for API responses
   app.use((_req, res, next) => {
@@ -72,6 +74,9 @@ async function startServer() {
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
+
+  // Cross-subdomain session & SSO routes
+  registerAuthSessionRoutes(app);
 
   // Health check
   app.get('/api/health', (_req, res) => {

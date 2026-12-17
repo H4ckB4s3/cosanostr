@@ -89,6 +89,91 @@ interface AuthModalProps {
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
 
+function usePinPadKeyboard({
+  active,
+  inputRef,
+  containerRef,
+  onDigit,
+  onBackspace,
+  onSubmit,
+}: {
+  active: boolean;
+  inputRef: React.RefObject<HTMLInputElement | null>;
+  containerRef?: React.RefObject<HTMLElement | null>;
+  onDigit: (digit: string) => void;
+  onBackspace: () => void;
+  onSubmit: () => void;
+}) {
+  const handlersRef = useRef({ onDigit, onBackspace, onSubmit });
+  useEffect(() => {
+    handlersRef.current = { onDigit, onBackspace, onSubmit };
+  }, [onDigit, onBackspace, onSubmit]);
+
+  useEffect(() => {
+    if (!active) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
+      const inModal = Boolean(containerRef?.current?.closest('[data-pin-modal="true"]'));
+      if (!inModal && document.querySelector('[data-pin-modal="true"]')) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isPinInput = Boolean(inputRef.current && target === inputRef.current);
+
+      if (isPinInput) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          handlersRef.current.onSubmit();
+        }
+        return;
+      }
+
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          target.closest('input, textarea, select, [contenteditable="true"]'))
+      ) {
+        return;
+      }
+
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        handlersRef.current.onDigit(e.key);
+        return;
+      }
+
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        e.preventDefault();
+        handlersRef.current.onBackspace();
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        if (
+          target &&
+          target.closest('button, a, [role="button"]') &&
+          !target.closest('[data-pin-pad-btn="true"]')
+        ) {
+          return;
+        }
+        e.preventDefault();
+        handlersRef.current.onSubmit();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [active, containerRef, inputRef]);
+}
+
 export type AuthPanel = 'unlock' | 'options' | 'create' | 'backup' | 'import' | 'bunker';
 
 export const AuthModal: React.FC<AuthModalProps> = ({
@@ -115,6 +200,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [nostrConnectWaiting, setNostrConnectWaiting] = useState(false);
   const [nostrConnectRefreshSeq, setNostrConnectRefreshSeq] = useState(0);
   const nostrConnectAbortRef = useRef<AbortController | null>(null);
+  const unlockContainerRef = useRef<HTMLDivElement | null>(null);
+  const unlockInputRef = useRef<HTMLInputElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [createdKeys, setCreatedKeys] = useState<{
     privHex: string;
@@ -235,10 +322,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     };
   }, [bunkerMode, nostrConnectRefreshSeq, open, panel]);
 
+  usePinPadKeyboard({
+    active: open && panel === 'unlock' && Boolean(vault || appPinLock),
+    inputRef: unlockInputRef,
+    containerRef: unlockContainerRef,
+    onDigit: (digit) => setPassword((p) => p + digit),
+    onBackspace: () => setPassword((p) => p.slice(0, -1)),
+    onSubmit: () => void handleUnlock(),
+  });
+
   if (!open) return null;
 
   const handleUnlock = async () => {
-    if (!password || (!vault && !appPinLock)) return;
+    if (!password || busy || (!vault && !appPinLock)) return;
     setBusy(true);
     try {
       // Check optional Duress PIN silently before decrypting vault
@@ -423,6 +519,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   return (
     <div
+      ref={unlockContainerRef}
+      data-pin-modal={panel === 'unlock' && (vault || appPinLock) ? 'true' : undefined}
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
       onClick={onClose}
     >
@@ -474,15 +572,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
 
             <input
+              ref={unlockInputRef}
               type="password"
               inputMode="numeric"
               pattern="[0-9]*"
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(sanitizeNumericPin(e.target.value))}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleUnlock();
-              }}
               placeholder="Enter numeric PIN…"
               className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] text-sm text-center font-mono-tabular tracking-widest text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
             />
@@ -492,6 +588,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <button
                   key={digit}
                   type="button"
+                  data-pin-pad-btn="true"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setPassword((p) => p + digit)}
                   className="w-16 h-16 rounded-full border border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-hover)] text-lg font-medium flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
                 >
@@ -500,6 +598,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               ))}
               <button
                 type="button"
+                data-pin-pad-btn="true"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setPassword((p) => p.slice(0, -1))}
                 className="w-16 h-16 rounded-full hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] flex items-center justify-center cursor-pointer"
                 aria-label="Backspace"
@@ -508,6 +608,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
               <button
                 type="button"
+                data-pin-pad-btn="true"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setPassword((p) => p + '0')}
                 className="w-16 h-16 rounded-full border border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-hover)] text-lg font-medium flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
               >
@@ -515,6 +617,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
               <button
                 type="button"
+                data-pin-pad-btn="true"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void handleUnlock()}
                 disabled={busy || !password}
                 className="w-16 h-16 rounded-full bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
@@ -1986,6 +2090,8 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
 }) => {
   const [pin, setPin] = useState('');
   const [busy, setBusy] = useState(false);
+  const padContainerRef = useRef<HTMLDivElement | null>(null);
+  const pinInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSubmit = async () => {
     if (!pin || busy || (!vault && !appPinLock)) return;
@@ -2034,8 +2140,20 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
     }
   };
 
+  usePinPadKeyboard({
+    active: Boolean(vault || appPinLock),
+    inputRef: pinInputRef,
+    containerRef: padContainerRef,
+    onDigit: (digit) => setPin((p) => p + digit),
+    onBackspace: () => setPin((p) => p.slice(0, -1)),
+    onSubmit: () => void handleSubmit(),
+  });
+
   return (
-    <div className="w-full max-w-sm mx-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-6">
+    <div
+      ref={padContainerRef}
+      className="w-full max-w-sm mx-auto rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-6"
+    >
       <div className="text-center mb-5 flex flex-col items-center">
         <NostrLogo className="w-14 h-11 text-[var(--text)] mb-2" />
         <div className="text-lg font-extrabold tracking-tight text-[var(--text)]">
@@ -2065,15 +2183,13 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
         </div>
 
         <input
+          ref={pinInputRef}
           type="password"
           inputMode="numeric"
           pattern="[0-9]*"
           autoComplete="current-password"
           value={pin}
           onChange={(e) => setPin(sanitizeNumericPin(e.target.value))}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void handleSubmit();
-          }}
           placeholder="Enter numeric PIN…"
           className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] font-mono-tabular tracking-widest text-sm text-center text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
         />
@@ -2083,6 +2199,8 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
             <button
               key={digit}
               type="button"
+              data-pin-pad-btn="true"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => setPin((p) => p + digit)}
               className="w-16 h-16 rounded-full border border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-hover)] text-lg font-medium flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
             >
@@ -2091,6 +2209,8 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
           ))}
           <button
             type="button"
+            data-pin-pad-btn="true"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setPin((p) => p.slice(0, -1))}
             className="w-16 h-16 rounded-full hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] flex items-center justify-center cursor-pointer"
             aria-label="Backspace"
@@ -2099,6 +2219,8 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
           </button>
           <button
             type="button"
+            data-pin-pad-btn="true"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setPin((p) => p + '0')}
             className="w-16 h-16 rounded-full border border-[var(--border)] bg-[var(--bg-secondary)] hover:bg-[var(--bg-hover)] text-lg font-medium flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
           >
@@ -2106,6 +2228,8 @@ export const PinUnlockPad: React.FC<PinUnlockPadProps> = ({
           </button>
           <button
             type="button"
+            data-pin-pad-btn="true"
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => void handleSubmit()}
             disabled={busy || !pin}
             className="w-16 h-16 rounded-full bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 flex items-center justify-center cursor-pointer"
@@ -2131,7 +2255,10 @@ interface AppLockScreenProps {
 
 export const AppLockScreen: React.FC<AppLockScreenProps> = (props) => {
   return (
-    <div className="fixed inset-0 z-[60] bg-[var(--bg)] flex items-center justify-center p-4">
+    <div
+      data-pin-modal="true"
+      className="fixed inset-0 z-[60] bg-[var(--bg)] flex items-center justify-center p-4"
+    >
       <PinUnlockPad {...props} />
     </div>
   );

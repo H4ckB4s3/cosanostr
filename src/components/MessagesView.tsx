@@ -547,12 +547,14 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         </div>
       )}
 
-      <div className="flex-1 min-h-0 flex">
-        {/* Conversation list: always visible on md+ tablets/desktop, hidden on mobile when a thread is open */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {/* Conversation list: 100% width by default, slides smoothly to 50% on md+ when a thread opens (hidden on mobile while viewing thread) */}
         <div
           className={`${
-            activePeer ? 'hidden md:flex md:w-[250px] lg:w-[270px] md:border-r md:border-[var(--border)]' : 'flex flex-1'
-          } flex-col min-h-0 overflow-y-auto divide-y divide-[var(--border)] shrink-0`}
+            activePeer
+              ? 'hidden md:flex md:w-1/2 md:border-r md:border-[var(--border)]'
+              : 'flex w-full'
+          } flex-col min-h-0 min-w-0 overflow-y-auto divide-y divide-[var(--border)] shrink-0 transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none`}
         >
           {threads.length === 0 ? (
             <div className="py-12 px-4 text-center text-xs text-[var(--text-secondary)]">
@@ -733,10 +735,18 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
           )}
         </div>
 
-        {/* Active Thread Pane */}
-        {activePeer ? (
-          <div className="flex-1 flex flex-col min-w-0 min-h-0">
-            <div className="px-3 py-2.5 border-b border-[var(--border)] flex flex-col gap-2 bg-[var(--bg-secondary)]/50 shrink-0">
+        {/* Active Thread Pane: slides in smoothly on the right 50% on md+ */}
+        <div
+          aria-hidden={!activePeer}
+          className={`${
+            activePeer
+              ? 'flex w-full md:w-1/2 opacity-100 translate-x-0'
+              : 'hidden md:flex md:w-0 opacity-0 translate-x-6 pointer-events-none'
+          } flex-col min-w-0 min-h-0 shrink-0 overflow-hidden transition-[width,opacity,transform] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none`}
+        >
+          {activePeer && (
+            <div className="flex-1 flex flex-col min-w-0 min-h-0">
+              <div className="px-3 py-2.5 border-b border-[var(--border)] flex flex-col gap-2 bg-[var(--bg-secondary)]/50 shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <div
                   className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer select-none"
@@ -802,28 +812,39 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   </div>
                 </div>
 
-                <div className="inline-flex rounded-full border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11px] font-semibold shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="inline-flex rounded-full border border-[var(--border)] bg-[var(--bg)] p-0.5 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setProtocol('nip17')}
+                      className={`px-2.5 py-1 rounded-full cursor-pointer ${
+                        protocol === 'nip17'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      NIP-17
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProtocol('nip04')}
+                      className={`px-2.5 py-1 rounded-full cursor-pointer ${
+                        protocol === 'nip04'
+                          ? 'bg-[var(--accent)] text-white'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      NIP-04
+                    </button>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => setProtocol('nip17')}
-                    className={`px-2.5 py-1 rounded-full cursor-pointer ${
-                      protocol === 'nip17'
-                        ? 'bg-[var(--accent)] text-white'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
+                    onClick={() => setActivePeer(null)}
+                    className="hidden md:inline-flex p-1.5 rounded-full hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] cursor-pointer"
+                    aria-label="Close conversation"
+                    title="Close conversation"
                   >
-                    NIP-17
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setProtocol('nip04')}
-                    className={`px-2.5 py-1 rounded-full cursor-pointer ${
-                      protocol === 'nip04'
-                        ? 'bg-[var(--accent)] text-white'
-                        : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    NIP-04
+                    <X className="w-4 h-4" />
                   </button>
                 </div>
               </div>
@@ -931,15 +952,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                 Send
               </button>
             </div>
-          </div>
-        ) : (
-          <div className="hidden md:flex flex-1 items-center justify-center p-6 text-center text-xs text-[var(--text-secondary)]">
-            <div>
-              <Lock className="w-7 h-7 mx-auto mb-2 text-[var(--accent)]" />
-              Select a conversation or enter an identity above to start an encrypted chat.
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </div>
   );

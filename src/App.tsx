@@ -86,6 +86,12 @@ import {
 } from './lib/nostr/relays.ts';
 import { clearPersonalRelayStorage } from './lib/nostr/nip66.ts';
 import {
+  bootstrapCrossDomainSession,
+  clearAuthSessionOnServer,
+  restoreSignerFromSession,
+  syncAuthSessionToServer,
+} from './lib/authSession.ts';
+import {
   copyText,
   downloadTextFile,
   isNativeAndroid,
@@ -220,6 +226,9 @@ export default function App() {
     }
     return null;
   });
+  const [resolvingAuthSession, setResolvingAuthSession] = useState<boolean>(
+    () => !isNativeAndroid() && !loadAppPinLock()
+  );
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialPanel, setAuthInitialPanel] = useState<AuthPanel | undefined>(
     undefined
@@ -609,6 +618,7 @@ export default function App() {
     setHomeNotes([]);
     setPrivateFollowedNotes([]);
     setActiveProfile(null);
+    void clearAuthSessionOnServer();
   }, [signer]);
 
   // Load Private Followed Feed (NIP-65 outbox routed + cache-first)
@@ -743,6 +753,147 @@ export default function App() {
     }
   }, [view, loadHomeFeed]);
 
+  const hydrateAccountStateForSigner = useCallback((pubHex: string) => {
+    // Pull Kind 0 + Kind 10002 (NIP-65) + Kind 3 + Kind 10003 + Kind 10050 (DM relays) for authenticated user
+    void relayPool
+      .query({ authors: [pubHex], kinds: [0, 3, 10002, 10003, 10050], limit: 12 }, 4200)
+      .then((evs) => {
+        eventStore.putEvents(evs);
+        const byKind = new Map<number, NostrEvent>();
+        for (const ev of evs) {
+          const cur = byKind.get(ev.kind);
+          if (!cur || ev.created_at > cur.created_at) byKind.set(ev.kind, ev);
+        }
+
+        const k0 = byKind.get(0);
+        if (k0) {
+          try {
+            profileCacheRef.current.set(pubHex, JSON.parse(k0.content));
+            setMetaVersion((v) => v + 1);
+          } catch {
+            // ignore
+          }
+        }
+
+        const k10002 = byKind.get(10002);
+        if (k10002) {
+          const nip65 = parseNip65Relays(k10002);
+          if (nip65.length) relayPool.setConfigs(nip65);
+        }
+
+        const k3 = byKind.get(3);
+        if (k3) {
+          const imported: FollowEntry[] = [];
+          for (const tag of k3.tags) {
+            if (tag[0] !== 'p' || !tag[1]) continue;
+            const npub = hexToNpub(tag[1]);
+            if (npub) {
+              imported.push({
+                npub,
+                domain: null,
+                nip05: null,
+                type: 'npub',
+                visibility: 'public',
+                addedAt: Date.now(),
+                relayHint: tag[2],
+                petname: tag[3],
+              });
+            }
+          }
+          if (imported.length) {
+            setFollowing((prev) => {
+              const map = new Map<string, FollowEntry>();
+              for (const existing of prev) {
+                map.set(existing.npub.toLowerCase(), existing);
+              }
+              for (const imp of imported) {
+                const key = imp.npub.toLowerCase();
+                const cur = map.get(key);
+                if (cur) {
+                  map.set(key, {
+                    ...cur,
+                    visibility: 'public',
+                    relayHint: cur.relayHint || imp.relayHint,
+                    petname: cur.petname || imp.petname,
+                  });
+                } else {
+                  map.set(key, imp);
+                }
+              }
+              return Array.from(map.values());
+            });
+          }
+        }
+
+        const k10003 = byKind.get(10003);
+        if (k10003) {
+          const ids = k10003.tags
+            .filter((t) => t[0] === 'e' && t[1])
+            .map((t) => t[1]);
+          if (ids.length) {
+            void relayPool.query({ ids: ids.slice(0, 30), kinds: [1] }, 3800).then((bms) => {
+              if (!bms.length) return;
+              setBookmarkedEvents((prev) => {
+                const seen = new Set(prev.map((x) => x.id));
+                return [...prev, ...bms.filter((b) => !seen.has(b.id))];
+              });
+            });
+          }
+        }
+      });
+  }, []);
+
+  // Restore active session across apex (https://cosanostr) & subdomains (https://<tld>.cosanostr)
+  useEffect(() => {
+    if (!resolvingAuthSession) return;
+    let cancelled = false;
+    void bootstrapCrossDomainSession()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.status === 'redirecting') return;
+        if (res.status === 'authenticated') {
+          const restored = restoreSignerFromSession(res.session);
+          if (restored) {
+            setSigner((prev) => {
+              if (prev && prev.pubHex === restored.pubHex) {
+                restored.destroy();
+                return prev;
+              }
+              prev?.destroy();
+              return restored;
+            });
+            setAppLocked(false);
+            if (res.session.vault && !vault) {
+              setVault(res.session.vault);
+            }
+            if (res.session.following?.length) {
+              setFollowing((prev) => {
+                if (prev.length > 0) return prev;
+                return res.session.following || prev;
+              });
+            }
+            hydrateAccountStateForSigner(restored.pubHex);
+          }
+        }
+        setResolvingAuthSession(false);
+      })
+      .catch(() => {
+        if (!cancelled) setResolvingAuthSession(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hydrateAccountStateForSigner, resolvingAuthSession, vault]);
+
+  // Keep cross-domain follow list synced while signed in
+  useEffect(() => {
+    if (!signer || appLocked || resolvingAuthSession) return;
+    const timer = window.setTimeout(() => {
+      void syncAuthSessionToServer(signer, vault, following);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [appLocked, following, resolvingAuthSession, signer, vault]);
+
   // Route appropriately after login/account creation
   const handleAuthenticated = useCallback(
     async (
@@ -753,6 +904,7 @@ export default function App() {
       signer?.destroy();
       setSigner(newSigner);
       setAppLocked(false);
+      setResolvingAuthSession(false);
       if (newSigner.method === 'nip55') {
         try {
           localStorage.setItem(
@@ -773,6 +925,7 @@ export default function App() {
         localStorage.setItem(VAULT_KEY, JSON.stringify(newVault));
         nativeVaultSave(newVault);
       }
+      void syncAuthSessionToServer(newSigner, newVault ?? vault, following);
       if (isNativeAndroid() && localStorage.getItem('cosanostr-bg-alerts') !== '0') {
         nativeStartRelayService(newSigner.pubHex);
       }
@@ -801,95 +954,9 @@ export default function App() {
         setView('home');
       }
 
-      // Pull Kind 0 + Kind 10002 (NIP-65) + Kind 3 + Kind 10003 + Kind 10050 (DM relays) for authenticated user
-      void relayPool
-        .query({ authors: [newSigner.pubHex], kinds: [0, 3, 10002, 10003, 10050], limit: 12 }, 4200)
-        .then((evs) => {
-          eventStore.putEvents(evs);
-          const byKind = new Map<number, NostrEvent>();
-          for (const ev of evs) {
-            const cur = byKind.get(ev.kind);
-            if (!cur || ev.created_at > cur.created_at) byKind.set(ev.kind, ev);
-          }
-
-          const k0 = byKind.get(0);
-          if (k0) {
-            try {
-              profileCacheRef.current.set(newSigner.pubHex, JSON.parse(k0.content));
-              setMetaVersion((v) => v + 1);
-            } catch {
-              // ignore
-            }
-          }
-
-          const k10002 = byKind.get(10002);
-          if (k10002) {
-            const nip65 = parseNip65Relays(k10002);
-            if (nip65.length) relayPool.setConfigs(nip65);
-          }
-
-          const k3 = byKind.get(3);
-          if (k3) {
-            const imported: FollowEntry[] = [];
-            for (const tag of k3.tags) {
-              if (tag[0] !== 'p' || !tag[1]) continue;
-              const npub = hexToNpub(tag[1]);
-              if (npub) {
-                imported.push({
-                  npub,
-                  domain: null,
-                  nip05: null,
-                  type: 'npub',
-                  visibility: 'public',
-                  addedAt: Date.now(),
-                  relayHint: tag[2],
-                  petname: tag[3],
-                });
-              }
-            }
-            if (imported.length) {
-              setFollowing((prev) => {
-                const map = new Map<string, FollowEntry>();
-                for (const existing of prev) {
-                  map.set(existing.npub.toLowerCase(), existing);
-                }
-                for (const imp of imported) {
-                  const key = imp.npub.toLowerCase();
-                  const cur = map.get(key);
-                  if (cur) {
-                    map.set(key, {
-                      ...cur,
-                      visibility: 'public',
-                      relayHint: cur.relayHint || imp.relayHint,
-                      petname: cur.petname || imp.petname,
-                    });
-                  } else {
-                    map.set(key, imp);
-                  }
-                }
-                return Array.from(map.values());
-              });
-            }
-          }
-
-          const k10003 = byKind.get(10003);
-          if (k10003) {
-            const ids = k10003.tags
-              .filter((t) => t[0] === 'e' && t[1])
-              .map((t) => t[1]);
-            if (ids.length) {
-              void relayPool.query({ ids: ids.slice(0, 30), kinds: [1] }, 3800).then((bms) => {
-                if (!bms.length) return;
-                setBookmarkedEvents((prev) => {
-                  const seen = new Set(prev.map((x) => x.id));
-                  return [...prev, ...bms.filter((b) => !seen.has(b.id))];
-                });
-              });
-            }
-          }
-        });
+      hydrateAccountStateForSigner(newSigner.pubHex);
     },
-    [dmTargetHex, signer, view]
+    [dmTargetHex, following, hydrateAccountStateForSigner, signer, vault, view]
   );
 
   // Resolve any identifier (HNS TLD, HNS SLD, ICANN, ENS, NIP-05, npub, nprofile, nevent, note)
@@ -1493,6 +1560,7 @@ export default function App() {
     clearAllWallets();
     nativeVaultClear();
     nativeStopRelayService();
+    void clearAuthSessionOnServer();
     clearResolverCaches();
     profileCacheRef.current.clear();
     hydratedIdsRef.current.clear();
@@ -1776,6 +1844,14 @@ export default function App() {
     zapTarget,
   ]);
 
+  if (appLocked && vault && !appPinLock && resolvingAuthSession) {
+    return (
+      <div className="min-h-[100dvh] bg-[var(--bg)] text-[var(--text)] flex items-center justify-center">
+        <Loader2 className="w-6 h-6 animate-spin text-[var(--accent)]" />
+      </div>
+    );
+  }
+
   if (appLocked && (appPinLock || vault)) {
     return (
       <>
@@ -1876,6 +1952,8 @@ export default function App() {
                   </div>
                 </div>
               </button>
+            ) : resolvingAuthSession ? (
+              <div className="w-full h-10 rounded-full bg-[var(--bg-secondary)] animate-pulse" />
             ) : (
               <button
                 type="button"
@@ -1945,7 +2023,7 @@ export default function App() {
                     <Lock className="w-3.5 h-3.5" />
                   </button>
                 )}
-                {!signer && (
+                {!signer && !resolvingAuthSession && (
                   <button
                     type="button"
                     onClick={() => openAuthModal(vault || appPinLock ? 'unlock' : undefined)}
@@ -2093,7 +2171,7 @@ export default function App() {
               )}
 
               {/* When account exists and is locked, show ONLY the numeric PIN unlock pad and no notes or create/import buttons */}
-              {!signer && (vault || appPinLock) ? (
+              {!signer && !resolvingAuthSession && (vault || appPinLock) ? (
                 <div className="py-10 px-4">
                   <PinUnlockPad
                     vault={vault}
@@ -2111,7 +2189,7 @@ export default function App() {
               ) : (
                 <>
                   {/* Onboarding options on Home when no account is configured yet */}
-                  {!signer && !resolvingInitialRoute && (
+                  {!signer && !resolvingInitialRoute && !resolvingAuthSession && (
                     <div className="py-8 px-6 max-w-md mx-auto text-center space-y-4 border-b border-[var(--border)]">
                       <div className="space-y-1.5">
                         <h3 className="text-base font-bold text-[var(--text)]">
@@ -2725,6 +2803,7 @@ export default function App() {
                 }
                 localStorage.removeItem(NIP55_SESSION_KEY);
                 nativeStopRelayService();
+                void clearAuthSessionOnServer();
                 notify('info', 'Signed out of active session');
               }}
               mutedPubkeys={mutedPubkeys}

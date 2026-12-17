@@ -455,6 +455,14 @@ export class ActiveSigner {
     return new ActiveSigner({ method: 'nip07', pubHex });
   }
 
+  static fromRestoredNip07(pubHex: string): ActiveSigner {
+    const clean = String(pubHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(clean)) {
+      throw new Error('Invalid stored NIP-07 public key');
+    }
+    return new ActiveSigner({ method: 'nip07', pubHex: clean });
+  }
+
   static async fromNip55(preferredPackage?: string): Promise<ActiveSigner> {
     const installed = nativeGetNip55Signers();
     const targetPkg =
@@ -505,6 +513,30 @@ export class ActiveSigner {
       pubHex: userPubHex,
       nip46Client: client,
       bunkerUri,
+    });
+  }
+
+  static fromRestoredNip46(opts: {
+    pubHex: string;
+    clientSecretHex: string;
+    remotePubHex: string;
+    relays: string[];
+    bunkerUri?: string;
+  }): ActiveSigner {
+    const cleanPub = String(opts.pubHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanPub)) {
+      throw new Error('Invalid stored NIP-46 public key');
+    }
+    const client = Nip46Client.restore(
+      opts.clientSecretHex,
+      opts.relays,
+      opts.remotePubHex
+    );
+    return new ActiveSigner({
+      method: 'nip46',
+      pubHex: cleanPub,
+      nip46Client: client,
+      bunkerUri: opts.bunkerUri,
     });
   }
 
@@ -572,6 +604,21 @@ export class ActiveSigner {
   exportPrivHex(): string | null {
     if (!this.privBytes) return null;
     return bytesToHex(this.privBytes);
+  }
+
+  exportNip46SessionData(): {
+    clientSecretHex: string;
+    remotePubHex: string;
+    relays: string[];
+    bunkerUri?: string;
+  } | null {
+    if (this.method !== 'nip46' || !this.nip46Client) return null;
+    const data = this.nip46Client.getSessionData();
+    if (!data) return null;
+    return {
+      ...data,
+      ...(this.bunkerUri ? { bunkerUri: this.bunkerUri } : {}),
+    };
   }
 
   async signEvent(unsigned: UnsignedNostrEvent): Promise<NostrEvent> {

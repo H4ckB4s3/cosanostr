@@ -617,8 +617,39 @@ export class Nip46Client {
     }
   }
 
+  static restore(
+    clientSecretHex: string,
+    relays: string[],
+    remotePubHex: string
+  ): Nip46Client {
+    const cleanHex = String(clientSecretHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanHex)) {
+      throw new Error('Invalid NIP-46 client secret');
+    }
+    const secretBytes = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) {
+      secretBytes[i] = parseInt(cleanHex.slice(i * 2, i * 2 + 2), 16);
+    }
+    const client = new Nip46Client(secretBytes, relays, remotePubHex.toLowerCase());
+    client.ensureConnectedAndSubscribed();
+    return client;
+  }
+
   getClientSecretHex(): string {
     return bytesToHexLocal(this.clientSecret);
+  }
+
+  getSessionData(): {
+    clientSecretHex: string;
+    remotePubHex: string;
+    relays: string[];
+  } | null {
+    if (!this.remotePubHex) return null;
+    return {
+      clientSecretHex: this.getClientSecretHex(),
+      remotePubHex: this.remotePubHex,
+      relays: [...this.relays],
+    };
   }
 
   async getPublicKey(): Promise<string> {
