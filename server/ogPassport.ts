@@ -114,23 +114,28 @@ function inferMode(
   return 'sld';
 }
 
+function sanitizeCleanLabel(input: string): string {
+  return String(input || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+}
+
 export function renderPassportOgPng(opts: PassportOgOptions): Buffer {
   const cleanId = truncateLabel(opts.identifier || 'cosanostr', 64);
   const mode = inferMode(cleanId, opts.mode);
-  const cleanNpub = opts.npub ? shortenNpubLabel(opts.npub) : '';
-  const cleanName = opts.displayName ? truncateLabel(opts.displayName, 36) : '';
-  const cleanNip05 = opts.nip05 ? truncateLabel(opts.nip05, 42) : '';
+  const fullNpub = opts.npub ? sanitizeCleanLabel(opts.npub) : '';
+  const cleanNpubShort = fullNpub ? shortenNpubLabel(fullNpub) : '';
+  const cleanName = opts.displayName ? truncateLabel(opts.displayName, 44) : '';
+  const cleanNip05 = opts.nip05 ? truncateLabel(opts.nip05, 52) : '';
   const defaultShareUrl =
     mode === 'tld'
       ? `https://${cleanId.replace(/\.cosanostr$/i, '')}.cosanostr`
       : `https://cosanostr/${cleanId}`;
-  const shareUrl = truncateLabel(opts.canonicalUrl || defaultShareUrl, 54);
+  const shareUrl = truncateLabel(opts.canonicalUrl || defaultShareUrl, 72);
 
   const cacheKey = JSON.stringify([
-    'passport-v1',
+    'passport-v2',
     cleanId,
     mode,
-    cleanNpub,
+    fullNpub,
     cleanName,
     cleanNip05,
     shareUrl,
@@ -139,44 +144,22 @@ export function renderPassportOgPng(opts: PassportOgOptions): Buffer {
   const cached = readPngCache(cacheKey);
   if (cached) return cached;
 
-  const kindLabel =
-    mode === 'tld'
-      ? 'HANDSHAKE TLD PASSPORT'
-      : mode === 'ens'
-        ? 'ENS IDENTITY PASSPORT'
-        : mode === 'nip05'
-          ? 'NIP-05 IDENTITY PASSPORT'
-          : mode === 'npub'
-            ? 'NOSTR KEY PASSPORT'
-            : 'DOMAIN TXT PASSPORT';
-
-  const badgeLabel =
-    mode === 'tld'
-      ? 'HNS TLD'
-      : mode === 'ens'
-        ? 'ENS .ETH'
-        : mode === 'nip05'
-          ? 'NIP-05'
-          : mode === 'npub'
-            ? 'NPUB'
-            : 'DNS / HNS';
-
-  const statusText = opts.verified || cleanNpub
-    ? 'TXT / NOSTR RECORD VERIFIED'
-    : 'ON-CHAIN & TXT RESOLUTION';
+  const statusText =
+    opts.verified || fullNpub
+      ? 'TXT / NOSTR RECORD VERIFIED'
+      : 'ON-CHAIN & TXT RESOLUTION';
 
   const idFontSize =
-    cleanId.length <= 13
-      ? 68
-      : cleanId.length <= 20
-        ? 54
-        : cleanId.length <= 28
-          ? 42
+    cleanId.length <= 14
+      ? 74
+      : cleanId.length <= 22
+        ? 58
+        : cleanId.length <= 32
+          ? 44
           : 34;
 
-  const mrzSubject = formatMrzSegment(cleanId).slice(0, 34);
-  const mrzLine1 = 'P<NOSTR<COSANOSTR<<IDENTITY<PASSPORT<<<<<<<<<<<<<<<<<<<<<<'.slice(0, 58);
-  const mrzLine2 = `P<${badgeLabel.replace(/[^A-Z0-9]/g, '')}<<${mrzSubject}<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<`.slice(0, 58);
+  const headerSubline = fullNpub || `NOSTR IDENTITY · ${cleanId}`;
+  const headerSubSize = headerSubline.length > 56 ? 13 : 14;
 
   const gridLines: string[] = [];
   for (let gx = 90; gx <= 1110; gx += 60) {
@@ -194,7 +177,7 @@ export function renderPassportOgPng(opts: PassportOgOptions): Buffer {
       <stop offset="100%" stop-color="#09111b" />
     </linearGradient>
     <radialGradient id="glow" cx="0.82" cy="0.34" r="0.55">
-      <stop offset="0%" stop-color="#1d9bf0" stop-opacity="0.24" />
+      <stop offset="0%" stop-color="#1d9bf0" stop-opacity="0.22" />
       <stop offset="100%" stop-color="#1d9bf0" stop-opacity="0" />
     </radialGradient>
     <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
@@ -207,72 +190,41 @@ export function renderPassportOgPng(opts: PassportOgOptions): Buffer {
   <rect width="1200" height="630" fill="url(#bgGrad)" />
   <rect width="1200" height="630" fill="url(#glow)" />
 
-  <!-- Passport Booklet Card -->
+  <!-- Passport Card -->
   <rect x="48" y="42" width="1104" height="546" rx="28" fill="#11151d" stroke="#242b38" stroke-width="2" />
   <rect x="60" y="54" width="1080" height="522" rx="20" fill="none" stroke="#1e293b" stroke-width="1" />
   ${gridLines.join('\n  ')}
 
-  <!-- Top Passport Header -->
-  <rect x="86" y="80" width="54" height="54" rx="14" fill="url(#accentGrad)" />
-  <svg x="95" y="89" width="36" height="36" viewBox="840 120 1350 1320">
+  <!-- Top Header with Nostr Icon & Full npub -->
+  <rect x="86" y="80" width="56" height="56" rx="14" fill="url(#accentGrad)" />
+  <svg x="96" y="90" width="36" height="36" viewBox="840 120 1350 1320">
     <path fill="#ffffff" d="${NOSTR_LOGO_PATH}" />
   </svg>
 
-  <text x="156" y="103" font-family="${SANS_FONT}" font-size="22" font-weight="700" fill="#f1f5f9" letter-spacing="1.2">COSA NOSTR</text>
-  <text x="156" y="126" font-family="${MONO_FONT}" font-size="13" fill="#8b95a5" letter-spacing="2">${escapeXml(kindLabel)}</text>
-
-  <!-- Top-Right Verification Stamp Chip -->
-  <rect x="836" y="84" width="278" height="44" rx="22" fill="#0f172a" stroke="#1d9bf0" stroke-opacity="0.55" stroke-width="1.5" />
-  <svg x="854" y="95" width="22" height="22" viewBox="840 120 1350 1320">
-    <path fill="#38bdf8" d="${NOSTR_LOGO_PATH}" />
-  </svg>
-  <text x="886" y="111" font-family="${MONO_FONT}" font-size="13" font-weight="700" fill="#38bdf8">${escapeXml(badgeLabel)} · NOSTR</text>
+  <text x="160" y="104" font-family="${SANS_FONT}" font-size="24" font-weight="700" fill="#f1f5f9" letter-spacing="1.2">COSA NOSTR</text>
+  <text x="160" y="130" font-family="${MONO_FONT}" font-size="${headerSubSize}" fill="#94a3b8">${escapeXml(headerSubline)}</text>
 
   <!-- Divider under Header -->
-  <line x1="86" y1="154" x2="1114" y2="154" stroke="#242b38" stroke-width="1.5" />
-
-  <!-- Left Bio-Data Block -->
-  <text x="86" y="198" font-family="${MONO_FONT}" font-size="13" fill="#8b95a5" letter-spacing="1.6">PASSPORT HOLDER / DOMAIN</text>
+  <line x1="86" y1="160" x2="1114" y2="160" stroke="#242b38" stroke-width="1.5" />
 
   <!-- Large Identifier (hnstld or domain.com) -->
-  <text x="86" y="274" font-family="${SANS_FONT}" font-size="${idFontSize}" font-weight="700" fill="#ffffff">${escapeXml(cleanId)}</text>
+  <text x="86" y="266" font-family="${SANS_FONT}" font-size="${idFontSize}" font-weight="700" fill="#ffffff">${escapeXml(cleanId)}</text>
 
-  <!-- Share URL line -->
-  <rect x="86" y="302" width="670" height="42" rx="10" fill="#0a0c10" stroke="#242b38" stroke-width="1" />
-  <text x="104" y="328" font-family="${MONO_FONT}" font-size="18" fill="#38bdf8">${escapeXml(shareUrl)}</text>
+  <!-- Share URL pill -->
+  <rect x="86" y="302" width="1028" height="52" rx="12" fill="#0a0c10" stroke="#242b38" stroke-width="1.2" />
+  <text x="108" y="335" font-family="${MONO_FONT}" font-size="20" fill="#38bdf8">${escapeXml(shareUrl)}</text>
 
-  <!-- Nostr Key / Identity Row with Nostr Icon -->
-  <rect x="86" y="364" width="670" height="86" rx="14" fill="#0d121b" stroke="#242b38" stroke-width="1" />
-  <rect x="102" y="382" width="50" height="50" rx="12" fill="#1d9bf0" fill-opacity="0.16" stroke="#1d9bf0" stroke-opacity="0.4" stroke-width="1" />
-  <svg x="111" y="391" width="32" height="32" viewBox="840 120 1350 1320">
+  <!-- Nostr Identity Row with Nostr Icon -->
+  <rect x="86" y="384" width="1028" height="128" rx="16" fill="#0d121b" stroke="#242b38" stroke-width="1.2" />
+  <rect x="108" y="414" width="68" height="68" rx="16" fill="#1d9bf0" fill-opacity="0.16" stroke="#1d9bf0" stroke-opacity="0.45" stroke-width="1.2" />
+  <svg x="120" y="426" width="44" height="44" viewBox="840 120 1350 1320">
     <path fill="#1d9bf0" d="${NOSTR_LOGO_PATH}" />
   </svg>
 
-  <text x="170" y="401" font-family="${MONO_FONT}" font-size="13" fill="#10b981" font-weight="700">${escapeXml(statusText)}</text>
-  <text x="170" y="427" font-family="${MONO_FONT}" font-size="17" fill="#e2e8f0">${escapeXml(
-    cleanNpub || (cleanNip05 ? cleanNip05 : `nostr:${cleanId}`)
+  <text x="198" y="440" font-family="${MONO_FONT}" font-size="14" fill="#10b981" font-weight="700">${escapeXml(statusText)}</text>
+  <text x="198" y="472" font-family="${MONO_FONT}" font-size="19" fill="#e2e8f0">${escapeXml(
+    cleanName || cleanNip05 || cleanNpubShort || `nostr:${cleanId}`
   )}</text>
-  ${
-    cleanName
-      ? `<text x="530" y="401" font-family="${SANS_FONT}" font-size="14" font-weight="700" fill="#cbd5e1">${escapeXml(cleanName)}</text>`
-      : ''
-  }
-
-  <!-- Right Passport Visa Seal with Nostr Icon -->
-  <circle cx="966" cy="310" r="126" fill="#0a0c10" fill-opacity="0.72" stroke="#1d9bf0" stroke-opacity="0.55" stroke-width="2.5" />
-  <circle cx="966" cy="310" r="110" fill="none" stroke="#38bdf8" stroke-opacity="0.4" stroke-width="1.5" stroke-dasharray="6 5" />
-  <circle cx="966" cy="310" r="82" fill="#1d9bf0" fill-opacity="0.1" />
-  <svg x="910" y="246" width="112" height="106" viewBox="840 120 1350 1320">
-    <path fill="#f1f5f9" d="${NOSTR_LOGO_PATH}" />
-  </svg>
-  <text x="966" y="382" text-anchor="middle" font-family="${MONO_FONT}" font-size="13" font-weight="700" fill="#38bdf8" letter-spacing="1.8">NOSTR SEAL</text>
-  <text x="966" y="403" text-anchor="middle" font-family="${MONO_FONT}" font-size="11" fill="#8b95a5" letter-spacing="1.4">${escapeXml(badgeLabel)}</text>
-
-  <!-- Machine Readable Zone (MRZ) Passport Footer -->
-  <line x1="86" y1="482" x2="1114" y2="482" stroke="#242b38" stroke-width="1.5" />
-  <rect x="86" y="496" width="1028" height="62" rx="10" fill="#0a0c10" stroke="#1e293b" stroke-width="1" />
-  <text x="108" y="522" font-family="${MONO_FONT}" font-size="16" fill="#8b95a5" letter-spacing="1.6">${escapeXml(mrzLine1)}</text>
-  <text x="108" y="546" font-family="${MONO_FONT}" font-size="16" fill="#cbd5e1" letter-spacing="1.6">${escapeXml(mrzLine2)}</text>
 </svg>`;
 
   const png = svgToPngBuffer(svg);
@@ -285,14 +237,16 @@ export function renderDefaultOgPng(opts?: {
   description?: string;
   canonicalOrigin?: string;
 }): Buffer {
-  const title = truncateLabel(opts?.title || 'COSA NOSTR', 44);
-  const subtitle = truncateLabel(
-    opts?.description || 'Decentralized Nostr Client · HNS · DNS · ENS',
-    76
-  );
+  const rawTitle = sanitizeCleanLabel(opts?.title || 'Cosa Nostr');
+  const baseTitle = rawTitle.split(/\s[—–-]\s/)[0].trim() || 'Cosa Nostr';
+  const title = /^cosa\s+nostr$/i.test(baseTitle)
+    ? 'Cosa Nostr'
+    : truncateLabel(baseTitle, 44);
+  const subtitle = 'Identity-First Nostr Client';
   const origin = truncateLabel(opts?.canonicalOrigin || 'https://cosanostr', 48);
+  const footerText = 'Resolve HNS/DNS/ENS domains (TXT record naming or NIP-05)';
 
-  const cacheKey = JSON.stringify(['default-v1', title, subtitle, origin]);
+  const cacheKey = JSON.stringify(['default-v2', title, subtitle, origin, footerText]);
   const cached = readPngCache(cacheKey);
   if (cached) return cached;
 
@@ -313,46 +267,22 @@ export function renderDefaultOgPng(opts?: {
   <rect x="44" y="40" width="1112" height="550" rx="28" fill="#11151d" stroke="#242b38" stroke-width="2" />
 
   <!-- Brand Emblem with Nostr Icon -->
-  <rect x="86" y="88" width="84" height="84" rx="22" fill="#1d9bf0" />
-  <svg x="102" y="104" width="52" height="52" viewBox="840 120 1350 1320">
+  <rect x="96" y="120" width="96" height="96" rx="24" fill="#1d9bf0" />
+  <svg x="115" y="139" width="58" height="58" viewBox="840 120 1350 1320">
     <path fill="#ffffff" d="${NOSTR_LOGO_PATH}" />
   </svg>
 
-  <text x="192" y="128" font-family="${SANS_FONT}" font-size="44" font-weight="700" fill="#ffffff" letter-spacing="-0.5">${escapeXml(title)}</text>
-  <text x="192" y="162" font-family="${MONO_FONT}" font-size="18" fill="#38bdf8">${escapeXml(origin)}</text>
+  <text x="218" y="166" font-family="${SANS_FONT}" font-size="56" font-weight="700" fill="#ffffff" letter-spacing="-0.6">${escapeXml(title)}</text>
+  <text x="218" y="206" font-family="${MONO_FONT}" font-size="20" fill="#38bdf8">${escapeXml(origin)}</text>
 
-  <text x="86" y="246" font-family="${SANS_FONT}" font-size="28" font-weight="700" fill="#e2e8f0">Identity-First Nostr Client for Handshake, DNS &amp; ENS</text>
-  <text x="86" y="286" font-family="${SANS_FONT}" font-size="20" fill="#8b95a5">${escapeXml(subtitle)}</text>
-
-  <!-- Feature Passport Chips -->
-  <rect x="86" y="340" width="244" height="72" rx="14" fill="#0a0c10" stroke="#242b38" stroke-width="1.5" />
-  <text x="106" y="370" font-family="${MONO_FONT}" font-size="13" font-weight="700" fill="#38bdf8">HNS / DNS / ENS</text>
-  <text x="106" y="394" font-family="${SANS_FONT}" font-size="14" fill="#cbd5e1">TXT &amp; NIP-05 Profiles</text>
-
-  <rect x="348" y="340" width="244" height="72" rx="14" fill="#0a0c10" stroke="#242b38" stroke-width="1.5" />
-  <text x="368" y="370" font-family="${MONO_FONT}" font-size="13" font-weight="700" fill="#10b981">PRIVATE GRAPH</text>
-  <text x="368" y="394" font-family="${SANS_FONT}" font-size="14" fill="#cbd5e1">Local + Kind-3 Follows</text>
-
-  <rect x="610" y="340" width="244" height="72" rx="14" fill="#0a0c10" stroke="#242b38" stroke-width="1.5" />
-  <text x="630" y="370" font-family="${MONO_FONT}" font-size="13" font-weight="700" fill="#f59e0b">NIP-17 &amp; ZAPS</text>
-  <text x="630" y="394" font-family="${SANS_FONT}" font-size="14" fill="#cbd5e1">Gift-Wrap DMs &amp; LNURL</text>
-
-  <!-- Right Side Mini Passport Preview -->
-  <rect x="884" y="88" width="230" height="324" rx="20" fill="#0a0c10" stroke="#1d9bf0" stroke-opacity="0.5" stroke-width="1.5" />
-  <circle cx="999" cy="186" r="56" fill="#1d9bf0" fill-opacity="0.14" stroke="#1d9bf0" stroke-opacity="0.45" stroke-width="1.5" />
-  <svg x="963" y="150" width="72" height="72" viewBox="840 120 1350 1320">
-    <path fill="#f1f5f9" d="${NOSTR_LOGO_PATH}" />
-  </svg>
-  <text x="999" y="280" text-anchor="middle" font-family="${MONO_FONT}" font-size="14" font-weight="700" fill="#38bdf8">hnstld.cosanostr</text>
-  <text x="999" y="308" text-anchor="middle" font-family="${MONO_FONT}" font-size="13" fill="#94a3b8">cosanostr/domain.com</text>
-  <text x="999" y="378" text-anchor="middle" font-family="${MONO_FONT}" font-size="12" fill="#10b981">DNSSEC · DANE · NIP-55</text>
+  <text x="96" y="320" font-family="${SANS_FONT}" font-size="40" font-weight="700" fill="#e2e8f0">${escapeXml(subtitle)}</text>
 
   <!-- Footer Strip -->
-  <line x1="86" y1="468" x2="1114" y2="468" stroke="#242b38" stroke-width="1.5" />
-  <svg x="86" y="494" width="32" height="32" viewBox="840 120 1350 1320">
+  <line x1="96" y1="454" x2="1104" y2="454" stroke="#242b38" stroke-width="1.5" />
+  <svg x="96" y="486" width="34" height="34" viewBox="840 120 1350 1320">
     <path fill="#38bdf8" d="${NOSTR_LOGO_PATH}" />
   </svg>
-  <text x="132" y="516" font-family="${MONO_FONT}" font-size="16" fill="#cbd5e1">Resolve any Handshake TLD, ICANN DNS, ENS (.eth), or NIP-05 directly in your browser.</text>
+  <text x="146" y="510" font-family="${MONO_FONT}" font-size="19" fill="#cbd5e1">${escapeXml(footerText)}</text>
 </svg>`;
 
   const png = svgToPngBuffer(svg);

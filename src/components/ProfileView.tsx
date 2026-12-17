@@ -48,6 +48,33 @@ export function formatLightningAddressShort(raw: string, maxChars = 13): string 
   return `${trimmed.slice(0, maxChars)}...`;
 }
 
+export function isReplyNote(ev: Pick<NostrEvent, 'tags'>): boolean {
+  return ev.tags.some((t) => t[0] === 'e' && t[3] !== 'mention');
+}
+
+export function resolveFollowParams(
+  identity: Pick<ResolvedIdentity, 'kind' | 'domain' | 'ensName' | 'nip05'>,
+  meta?: Pick<ProfileMetadata, 'domain' | 'nip05'>
+): { domain: string | null; nip05: string | null } {
+  if (
+    identity.kind === 'npub' ||
+    identity.kind === 'nprofile' ||
+    identity.kind === 'hex'
+  ) {
+    return { domain: null, nip05: null };
+  }
+  if (identity.kind === 'nip05') {
+    return {
+      domain: null,
+      nip05: identity.nip05 || meta?.nip05 || null,
+    };
+  }
+  return {
+    domain: identity.domain || identity.ensName || meta?.domain || null,
+    nip05: identity.nip05 || meta?.nip05 || null,
+  };
+}
+
 function renderBioWithLinks(bio: string): React.ReactNode {
   const tokenRe = /(https?:\/\/[^\s<>"{}|\\^`]+)/gi;
   const nodes: React.ReactNode[] = [];
@@ -509,9 +536,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     identity.txtFields.pfp ||
     '';
 
+  const { domain: followDomain, nip05: followNip05 } = resolveFollowParams(identity, meta);
+  const rootNotesCount = notes.filter((n) => !isReplyNote(n)).length;
+  const repliesCount = notes.filter((n) => isReplyNote(n)).length;
   const filteredNotes = notes.filter((n) => {
-    const isReply = n.tags.some((t) => t[0] === 'e');
-    return tab === 'replies' ? isReply : !isReply;
+    const reply = isReplyNote(n);
+    return tab === 'replies' ? reply : !reply;
   });
 
   const applyVerifiedTxtToProfile = (
@@ -926,7 +956,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      onPublicFollowToggle(npub, effectiveDomain, effectiveNip05)
+                      onPublicFollowToggle(npub, followDomain, followNip05)
                     }
                     className={`p-2.5 rounded-full border cursor-pointer transition-colors ${
                       isPublicFollowed
@@ -956,7 +986,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <button
                   type="button"
                   onClick={() =>
-                    onFollowToggle(npub, effectiveDomain, effectiveNip05)
+                    onFollowToggle(npub, followDomain, followNip05)
                   }
                   title={
                     isFollowed
@@ -1321,8 +1351,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       <div className="flex items-center border-b border-[var(--border)] text-sm font-semibold">
         {(
           [
-            ['notes', 'Notes'],
-            ['replies', 'Replies'],
+            ['notes', rootNotesCount > 0 ? `Notes (${rootNotesCount})` : 'Notes'],
+            ['replies', repliesCount > 0 ? `Replies (${repliesCount})` : 'Replies'],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -1357,15 +1387,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ) : filteredNotes.length === 0 ? (
         <div className="py-10 text-center space-y-2">
           <p className="text-xs text-[var(--text-secondary)]">
-            No {tab} found yet for this profile.
+            {tab === 'notes' && repliesCount > 0
+              ? `No standalone notes yet — this profile has ${repliesCount} replies.`
+              : `No ${tab} found yet for this profile.`}
           </p>
-          <button
-            type="button"
-            onClick={() => setRefreshSeq((s) => s + 1)}
-            className="px-4 py-1.5 rounded-full border border-[var(--border)] text-xs font-semibold hover:bg-[var(--bg-hover)] cursor-pointer"
-          >
-            Retry Outbox Relays
-          </button>
+          <div className="flex items-center justify-center gap-2">
+            {tab === 'notes' && repliesCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab('replies')}
+                className="px-4 py-1.5 rounded-full bg-[var(--accent)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] cursor-pointer"
+              >
+                View {repliesCount} replies
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setRefreshSeq((s) => s + 1)}
+              className="px-4 py-1.5 rounded-full border border-[var(--border)] text-xs font-semibold hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              Retry Outbox Relays
+            </button>
+          </div>
         </div>
       ) : (
         <>

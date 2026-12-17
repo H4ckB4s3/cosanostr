@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Download,
   Link2,
@@ -12,8 +12,30 @@ import {
   npubToHex,
   shortenNpub,
 } from '../lib/nostr/crypto.ts';
+import { relayPool } from '../lib/nostr/relays.ts';
 import { sanitizeExternalHttpUrl } from '../lib/identity/resolver.ts';
 import type { FollowEntry, FollowVisibility, ProfileMetadata } from '../lib/types.ts';
+
+export function formatFollowDisplay(
+  f: Pick<FollowEntry, 'npub' | 'domain' | 'nip05' | 'type'>,
+  meta?: ProfileMetadata
+): { name: string; handle: string; pic: string } {
+  const isNpubFollow = f.type === 'npub' || (!f.domain && !f.nip05);
+  const name = isNpubFollow
+    ? meta?.display_name || meta?.name || shortenNpub(f.npub)
+    : f.domain
+      ? meta?.display_name || meta?.name || f.domain
+      : f.nip05
+        ? meta?.display_name || meta?.name || f.nip05
+        : shortenNpub(f.npub);
+
+  const handle = f.domain
+    ? `@${f.domain}`
+    : f.nip05 || `@${shortenNpub(f.npub)}`;
+
+  const pic = meta?.picture ? sanitizeExternalHttpUrl(meta.picture) : '';
+  return { name, handle, pic };
+}
 
 interface FollowingViewProps {
   following: FollowEntry[];
@@ -39,6 +61,25 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
   onSyncKind3,
 }) => {
   const [filter, setFilter] = useState<'all' | 'private' | 'public'>('all');
+  const [, setHydrateTick] = useState(0);
+
+  useEffect(() => {
+    const missingHexes = following
+      .map((f) => npubToHex(f.npub))
+      .filter((h): h is string => Boolean(h && !profileCache.has(h)));
+    if (!missingHexes.length) return;
+    let cancelled = false;
+    void relayPool.hydrateAuthors(missingHexes.slice(0, 80)).then((map) => {
+      if (cancelled || !map.size) return;
+      for (const [k, v] of map.entries()) {
+        profileCache.set(k.toLowerCase(), v);
+      }
+      setHydrateTick((t) => t + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [following, profileCache]);
 
   const counts = useMemo(() => {
     let priv = 0;
@@ -145,12 +186,7 @@ export const FollowingView: React.FC<FollowingViewProps> = ({
           {visibleList.map((f) => {
             const hex = npubToHex(f.npub);
             const meta = hex ? profileCache.get(hex) : undefined;
-            const name =
-              meta?.display_name || meta?.name || shortenNpub(f.npub);
-            const pic = meta?.picture ? sanitizeExternalHttpUrl(meta.picture) : '';
-            const handle = f.domain
-              ? `@${f.domain}`
-              : f.nip05 || `@${shortenNpub(f.npub)}`;
+            const { name, handle, pic } = formatFollowDisplay(f, meta);
             const isPublic = f.visibility === 'public';
 
             return (

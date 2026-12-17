@@ -52,10 +52,14 @@ import { ProfileView } from './components/ProfileView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { ToastContainer, type ToastMessage } from './components/Toast.tsx';
 import {
+  buildApexSearchUrl,
+  buildApexTabUrl,
   classifyIdentifier,
   clearResolverCaches,
   extractRouteTarget,
+  getApexOriginFromLocation,
   getVerifiedIdentity,
+  isSubdomainCosanostrHost,
   resolveIdentity,
   sanitizeExternalHttpUrl,
 } from './lib/identity/resolver.ts';
@@ -114,9 +118,8 @@ import {
   WALLETS_STORAGE_KEY,
 } from './lib/nostr/wallet.ts';
 import {
-  loadSeoSettings,
+  DEFAULT_SEO_SETTINGS,
   syncDocumentSeo,
-  type SeoSettings,
 } from './lib/seo.ts';
 import type {
   DmPolicy,
@@ -189,11 +192,6 @@ export default function App() {
   const [online, setOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [seoSettings, setSeoSettings] = useState<SeoSettings>(() => loadSeoSettings());
-
-  // Startup Splash Screen (housestyle blue + white Nostr icon while relays connect)
-  const [showSplash, setShowSplash] = useState(true);
-  const [splashFading, setSplashFading] = useState(false);
 
   // Auth & Signer + Optional PIN / Duress PIN
   const [vault, setVault] = useState<EncryptedKeyVault | null>(() => loadInitialVault());
@@ -383,29 +381,13 @@ export default function App() {
     };
   }, []);
 
-  // Connect relay pool, hydrate persistent IndexedDB eventStore, and dismiss startup splash
+  // Connect relay pool and hydrate persistent IndexedDB eventStore immediately (no blocking splash)
   useEffect(() => {
-    let active = true;
     const unsub = relayPool.onStatusChange((states) => {
       setRelayStates(states);
     });
 
-    const metaTargetEl = document.querySelector('meta[name="cosanostr:route-target"]');
-    const initialTarget = extractRouteTarget({
-      hostname: window.location.hostname,
-      pathname: window.location.pathname,
-      search: window.location.search,
-      hash: window.location.hash,
-      metaTarget: metaTargetEl?.getAttribute('content') || undefined,
-    });
-    const native = isNativeAndroid();
-    const minMs = native ? 1000 : initialTarget.identifier ? 260 : 420;
-    const maxMs = native ? 2500 : initialTarget.identifier ? 1000 : 1400;
-
-    const minSplash = new Promise<void>((resolve) => window.setTimeout(resolve, minMs));
-    const maxSplash = new Promise<void>((resolve) => window.setTimeout(resolve, maxMs));
-
-    const hydrateTask = eventStore.ensureHydrated().then(() => {
+    void eventStore.ensureHydrated().then(() => {
       if (loadAppPinLock() || loadInitialVault()) return;
       // Seed Home feed from IndexedDB if unlocked and localStorage cache was empty
       setHomeNotes((prev) => {
@@ -422,21 +404,9 @@ export default function App() {
       });
     });
 
-    const connectTask = relayPool.connectAll();
-
-    void Promise.race([
-      Promise.all([minSplash, Promise.allSettled([hydrateTask, connectTask])]),
-      maxSplash,
-    ]).then(() => {
-      if (!active) return;
-      setSplashFading(true);
-      window.setTimeout(() => {
-        if (active) setShowSplash(false);
-      }, 280);
-    });
+    void relayPool.connectAll();
 
     return () => {
-      active = false;
       unsub();
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -948,6 +918,9 @@ export default function App() {
       setSearchInput(target.identifier);
       void openIdentifier(target.identifier);
     } else if (target.view) {
+      if (target.view === 'explore' && target.tag) {
+        setActiveTag(target.tag);
+      }
       setView(target.view);
     }
 
@@ -973,7 +946,7 @@ export default function App() {
       ? profileCacheRef.current.get(activeProfile.hex)
       : undefined;
     syncDocumentSeo({
-      seo: seoSettings,
+      seo: DEFAULT_SEO_SETTINGS,
       view,
       activeProfile,
       activeProfileMeta: activeMeta,
@@ -1020,7 +993,7 @@ export default function App() {
       }
     }
     initialMountRef.current = false;
-  }, [activeProfile, seoSettings, view]);
+  }, [activeProfile, view]);
 
   // Open my own profile
   const openMyProfile = useCallback(() => {
@@ -1275,9 +1248,18 @@ export default function App() {
       );
       actionLabel = 'Removed from public Nostr Kind-3 list (kept private locally)';
     } else if (existing) {
-      next = following.map((f) =>
-        f.npub.toLowerCase() === lower ? { ...f, visibility: 'public' } : f
-      );
+      next = following.map((f) => {
+        if (f.npub.toLowerCase() !== lower) return f;
+        const nextDomain = domain ?? f.domain;
+        const nextNip05 = nip05 ?? f.nip05;
+        return {
+          ...f,
+          domain: nextDomain,
+          nip05: nextNip05,
+          type: nextDomain ? 'domain' : nextNip05 ? 'nip05' : 'npub',
+          visibility: 'public',
+        };
+      });
       actionLabel = 'Promoted to public Nostr Kind-3 follow';
     } else {
       const entry: FollowEntry = {
@@ -1631,6 +1613,15 @@ export default function App() {
 
   const handleNavClick = (id: NavView) => {
     setMobileMoreOpen(false);
+    if (
+      !isNativeAndroid() &&
+      typeof window !== 'undefined' &&
+      isSubdomainCosanostrHost(window.location.hostname)
+    ) {
+      const apex = getApexOriginFromLocation(window.location);
+      window.location.assign(buildApexTabUrl(id, apex));
+      return;
+    }
     if (id === 'profile') {
       if (signer) {
         void openIdentifier(signer.npub);
@@ -1723,21 +1714,9 @@ export default function App() {
     zapTarget,
   ]);
 
-  const splashOverlay = showSplash ? (
-    <div
-      className={`fixed inset-0 z-[100] bg-[#1D9BF0] flex items-center justify-center transition-opacity duration-300 ${
-        splashFading ? 'opacity-0 pointer-events-none' : 'opacity-100'
-      }`}
-      aria-label="Loading Cosa Nostr"
-    >
-      <NostrLogo className="w-28 h-24 text-white" />
-    </div>
-  ) : null;
-
   if (appLocked && (appPinLock || vault)) {
     return (
       <>
-        {splashOverlay}
         <AppLockScreen
           vault={vault}
           appPinLock={appPinLock}
@@ -1772,14 +1751,13 @@ export default function App() {
 
   return (
     <div className="min-h-[100dvh] bg-[var(--bg)] text-[var(--text)]">
-      {splashOverlay}
       <div className="max-w-[1360px] mx-auto flex min-h-[100dvh]">
         {/* Left Navigation Rail (Tablet + Desktop) */}
         <aside className="hidden md:flex flex-col w-[76px] lg:w-[236px] shrink-0 px-3 py-4 sticky top-0 h-screen justify-between">
           <div className="space-y-1.5">
             <button
               type="button"
-              onClick={() => setView('home')}
+              onClick={() => handleNavClick('home')}
               className="flex items-center gap-2.5 px-3 py-2 mb-3 text-left cursor-pointer group"
             >
               <NostrLogo className="w-9 h-8 text-[var(--text)] shrink-0" />
@@ -1920,7 +1898,18 @@ export default function App() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                void openIdentifier(searchInput);
+                const q = searchInput.trim();
+                if (!q) return;
+                if (
+                  !nativeAndroid &&
+                  typeof window !== 'undefined' &&
+                  isSubdomainCosanostrHost(window.location.hostname)
+                ) {
+                  const apex = getApexOriginFromLocation(window.location);
+                  window.location.assign(buildApexSearchUrl(q, apex));
+                  return;
+                }
+                void openIdentifier(q);
               }}
               className="flex items-center gap-2"
             >
@@ -2471,7 +2460,7 @@ export default function App() {
             (activeProfile ? (
               <ProfileView
                 identity={activeProfile}
-                canonicalOrigin={seoSettings.canonicalOrigin}
+                canonicalOrigin={DEFAULT_SEO_SETTINGS.canonicalOrigin}
                 signer={signer}
                 profileCache={profileCacheRef.current}
                 followingNpubs={followingNpubs}
@@ -2672,8 +2661,6 @@ export default function App() {
               onUpdateDmPolicy={handleUpdateDmPolicy}
               wallets={wallets}
               onUpdateWallets={setWallets}
-              seoSettings={seoSettings}
-              onUpdateSeoSettings={setSeoSettings}
               onCopy={copyToClipboard}
               onNotify={notify}
             />
@@ -2698,9 +2685,14 @@ export default function App() {
               <div className="divide-y divide-[var(--border)]">
                 {whatsHappeningPosts.map((ev) => {
                   const meta = profileCacheRef.current.get(ev.pubkey);
+                  const followEntry = following.find(
+                    (f) => npubToHex(f.npub)?.toLowerCase() === ev.pubkey.toLowerCase()
+                  );
                   const authorLabel =
                     meta?.display_name ||
                     meta?.name ||
+                    followEntry?.domain ||
+                    followEntry?.nip05 ||
                     shortenNpub(hexToNpub(ev.pubkey) || ev.pubkey);
                   return (
                     <button
@@ -3128,7 +3120,7 @@ export default function App() {
         <QrShareModal
           open={Boolean(qrShareData)}
           onClose={() => setQrShareData(null)}
-          canonicalOrigin={seoSettings.canonicalOrigin}
+          canonicalOrigin={DEFAULT_SEO_SETTINGS.canonicalOrigin}
           {...qrShareData}
           onCopy={copyToClipboard}
         />

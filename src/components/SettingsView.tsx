@@ -12,8 +12,6 @@ import {
   Download,
   Eye,
   EyeOff,
-  Globe,
-  Image as ImageIcon,
   Lock,
   LogOut,
   Monitor,
@@ -21,7 +19,6 @@ import {
   Plus,
   RefreshCw,
   Server,
-  Share2,
   ShieldAlert,
   ShieldCheck,
   Sun,
@@ -72,14 +69,6 @@ import {
   nativeStartRelayService,
   nativeStopRelayService,
 } from '../lib/native/androidBridge.ts';
-import {
-  buildPassportOgImagePath,
-  DEFAULT_SEO_SETTINGS,
-  loadSeoSettings,
-  resetSeoSettings,
-  saveSeoSettings,
-  type SeoSettings,
-} from '../lib/seo.ts';
 import type {
   DmPolicy,
   DnsServerConfig,
@@ -119,8 +108,6 @@ interface SettingsViewProps {
   onUpdateDmPolicy: (next: DmPolicy) => void;
   wallets: WalletConnection[];
   onUpdateWallets: (next: WalletConnection[]) => void;
-  seoSettings?: SeoSettings;
-  onUpdateSeoSettings?: (next: SeoSettings) => void;
   onCopy: (val: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', text: string) => void;
 }
@@ -145,8 +132,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateDmPolicy,
   wallets,
   onUpdateWallets,
-  seoSettings,
-  onUpdateSeoSettings,
   onCopy,
   onNotify,
 }) => {
@@ -219,19 +204,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [bgRelayAlerts, setBgRelayAlerts] = useState<boolean>(
     () => localStorage.getItem('cosanostr-bg-alerts') !== '0'
   );
-
-  // SEO & Social Sharing (OpenGraph) local state
-  const [seoDraft, setSeoDraft] = useState<SeoSettings>(
-    () => seoSettings || loadSeoSettings()
-  );
-  const [passportPreviewInput, setPassportPreviewInput] = useState('hnstld');
-  const [passportPreviewMode, setPassportPreviewMode] = useState<'auto' | 'tld' | 'sld'>('auto');
-
-  useEffect(() => {
-    if (seoSettings) {
-      setSeoDraft(seoSettings);
-    }
-  }, [seoSettings]);
 
   useEffect(() => {
     if (window.matchMedia('(display-mode: standalone)').matches) {
@@ -1942,255 +1914,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <Plus className="w-3.5 h-3.5 -ml-1" />
             Connect Wallet
           </button>
-        </div>
-      </section>
-
-      {/* SEO & Social Sharing (OpenGraph) */}
-      <section id="seo-settings" className="p-4 border-b border-[var(--border)] space-y-4">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <h3 className="text-base font-bold inline-flex items-center gap-2">
-              <Globe className="w-4 h-4 text-[var(--accent)]" />
-              SEO &amp; Social Sharing (OpenGraph)
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Configure canonical domain, search engine metadata, default banner, and dynamic Nostr Passport OG cards for{' '}
-              <span className="font-mono-tabular">tld.html</span> (<span className="font-mono-tabular">hnstld.cosanostr</span>) &amp;{' '}
-              <span className="font-mono-tabular">sld.html</span> (<span className="font-mono-tabular">cosanostr/domain.com</span>).
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              const reset = resetSeoSettings();
-              setSeoDraft(reset);
-              onUpdateSeoSettings?.(reset);
-              onNotify('info', 'Reset SEO settings to defaults');
-            }}
-            className="px-3 py-1.5 rounded-full border border-[var(--border)] text-xs font-semibold hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer"
-          >
-            <RefreshCw className="w-3 h-3" />
-            Reset
-          </button>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-              Canonical HNS Origin
-            </label>
-            <input
-              type="text"
-              value={seoDraft.canonicalOrigin}
-              onChange={(e) => setSeoDraft({ ...seoDraft, canonicalOrigin: e.target.value })}
-              placeholder={DEFAULT_SEO_SETTINGS.canonicalOrigin}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] font-mono-tabular text-xs"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-              Site Title
-            </label>
-            <input
-              type="text"
-              value={seoDraft.siteTitle}
-              onChange={(e) => setSeoDraft({ ...seoDraft, siteTitle: e.target.value })}
-              placeholder={DEFAULT_SEO_SETTINGS.siteTitle}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] text-xs"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-            Meta Description
-          </label>
-          <textarea
-            rows={2}
-            value={seoDraft.siteDescription}
-            onChange={(e) => setSeoDraft({ ...seoDraft, siteDescription: e.target.value })}
-            className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] text-xs resize-none"
-          />
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-              SEO Keywords
-            </label>
-            <input
-              type="text"
-              value={seoDraft.keywords}
-              onChange={(e) => setSeoDraft({ ...seoDraft, keywords: e.target.value })}
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] text-xs"
-            />
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-              Default OG Image Path / URL
-            </label>
-            <input
-              type="text"
-              value={seoDraft.defaultOgImage}
-              onChange={(e) => setSeoDraft({ ...seoDraft, defaultOgImage: e.target.value })}
-              placeholder="/api/og/default.png"
-              className="w-full px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] font-mono-tabular text-xs"
-            />
-          </div>
-        </div>
-
-        <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
-          <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-            <input
-              type="checkbox"
-              checked={seoDraft.allowIndexing}
-              onChange={(e) => setSeoDraft({ ...seoDraft, allowIndexing: e.target.checked })}
-              className="accent-[var(--accent)]"
-            />
-            Allow search crawler indexing (index, follow)
-          </label>
-          <button
-            type="button"
-            onClick={() => {
-              const saved = saveSeoSettings(seoDraft);
-              setSeoDraft(saved);
-              onUpdateSeoSettings?.(saved);
-              onNotify('success', 'SEO & OpenGraph settings saved');
-            }}
-            className="px-4 py-2 rounded-full bg-[var(--accent)] text-white text-xs font-bold hover:bg-[var(--accent-hover)] inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Check className="w-3.5 h-3.5" />
-            Save SEO Settings
-          </button>
-        </div>
-
-        {/* Default OG Banner Preview */}
-        <div className="p-3 rounded-2xl border border-[var(--border)] bg-[var(--bg-secondary)] space-y-2.5">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-bold inline-flex items-center gap-1.5">
-              <ImageIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
-              Default OG Share Image (1200×630)
-            </span>
-            <button
-              type="button"
-              onClick={() =>
-                onCopy(
-                  `${seoDraft.canonicalOrigin.replace(/\/+$/, '')}/api/og/default.png`
-                )
-              }
-              className="px-2.5 py-1 rounded-full border border-[var(--border)] text-[11px] font-semibold hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer"
-            >
-              <Copy className="w-3 h-3" />
-              Copy OG URL
-            </button>
-          </div>
-          <div className="rounded-xl overflow-hidden border border-[var(--border)] bg-[#0a0c10]">
-            <img
-              src={`/api/og/default.png?origin=${encodeURIComponent(
-                seoDraft.canonicalOrigin
-              )}&title=${encodeURIComponent(seoDraft.siteTitle)}`}
-              alt="Default Cosa Nostr OpenGraph share image"
-              className="w-full h-auto block"
-            />
-          </div>
-        </div>
-
-        {/* Dynamic Passport OG Generator Preview */}
-        <div className="p-3 rounded-2xl border border-[var(--border)] bg-[var(--bg-secondary)] space-y-2.5">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <span className="text-xs font-bold inline-flex items-center gap-1.5">
-              <Share2 className="w-3.5 h-3.5 text-[var(--accent)]" />
-              Live User Passport OG Card Preview
-            </span>
-            <div className="inline-flex items-center gap-1">
-              {(['hnstld', 'domain.com', 'vitalik.eth'] as const).map((sample) => (
-                <button
-                  key={sample}
-                  type="button"
-                  onClick={() => {
-                    setPassportPreviewInput(sample);
-                    setPassportPreviewMode(sample.includes('.') ? 'sld' : 'tld');
-                  }}
-                  className="px-2.5 py-1 rounded-full border border-[var(--border)] bg-[var(--bg)] text-[11px] font-mono-tabular hover:border-[var(--accent)] cursor-pointer"
-                >
-                  {sample}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <input
-              type="text"
-              value={passportPreviewInput}
-              onChange={(e) => setPassportPreviewInput(e.target.value)}
-              placeholder="hnstld or domain.com"
-              className="flex-1 min-w-[160px] px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg)] font-mono-tabular text-xs"
-            />
-            <select
-              value={passportPreviewMode}
-              onChange={(e) =>
-                setPassportPreviewMode(e.target.value as 'auto' | 'tld' | 'sld')
-              }
-              className="px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--bg)] text-xs font-semibold"
-            >
-              <option value="auto">Auto</option>
-              <option value="tld">TLD (*.cosanostr)</option>
-              <option value="sld">SLD (cosanostr/...)</option>
-            </select>
-          </div>
-
-          {(() => {
-            const cleanTarget = passportPreviewInput.trim() || 'hnstld';
-            const effectiveMode =
-              passportPreviewMode !== 'auto'
-                ? passportPreviewMode
-                : cleanTarget.includes('.') || cleanTarget.includes('@')
-                  ? 'sld'
-                  : 'tld';
-            const ogSrc = buildPassportOgImagePath({
-              identifier: cleanTarget,
-              mode: effectiveMode,
-            });
-            const originClean = seoDraft.canonicalOrigin.replace(/\/+$/, '');
-            const hostOnly = originClean.replace(/^https?:\/\//i, '');
-            const shareLink =
-              effectiveMode === 'tld'
-                ? `https://${cleanTarget.replace(/\.cosanostr$/i, '')}.${hostOnly}`
-                : `${originClean}/${cleanTarget}`;
-            return (
-              <>
-                <div className="rounded-xl overflow-hidden border border-[var(--border)] bg-[#0a0c10]">
-                  <img
-                    src={ogSrc}
-                    alt={`${cleanTarget} Nostr Passport OG card`}
-                    className="w-full h-auto block"
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[var(--text-secondary)]">
-                  <span className="font-mono-tabular truncate">Share URL: {shareLink}</span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onCopy(shareLink)}
-                      className="px-2.5 py-1 rounded-full border border-[var(--border)] font-semibold hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 cursor-pointer text-[var(--text)]"
-                    >
-                      <Copy className="w-3 h-3" />
-                      Copy Share URL
-                    </button>
-                    <a
-                      href={ogSrc}
-                      download={`${cleanTarget}-passport.png`}
-                      className="px-2.5 py-1 rounded-full border border-[var(--border)] font-semibold hover:bg-[var(--bg-hover)] inline-flex items-center gap-1 text-[var(--text)]"
-                    >
-                      <Download className="w-3 h-3" />
-                      PNG
-                    </a>
-                  </div>
-                </div>
-              </>
-            );
-          })()}
         </div>
       </section>
 

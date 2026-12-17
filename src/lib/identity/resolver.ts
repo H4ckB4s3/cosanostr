@@ -349,11 +349,16 @@ export function extractRouteTarget(loc: {
   search: string;
   hash: string;
   metaTarget?: string;
-}): { identifier?: string; view?: NavView } {
-  const host = String(loc.hostname || '').toLowerCase();
+}): { identifier?: string; view?: NavView; tag?: string } {
+  const host = String(loc.hostname || '').toLowerCase().split(':')[0];
   const params = new URLSearchParams(loc.search || '');
   const rawPath = String(loc.pathname || '').replace(/^\/+|\/+$/g, '');
-  const decodedPath = rawPath ? decodeURIComponent(rawPath) : '';
+  let decodedPath = rawPath;
+  try {
+    decodedPath = rawPath ? decodeURIComponent(rawPath) : '';
+  } catch {
+    decodedPath = rawPath;
+  }
   const hash = String(loc.hash || '').replace(/^#/, '');
 
   // 1. Subdomain routing: hnstld.cosanostr / sld.tld.cosanostr / name.eth.cosanostr
@@ -396,12 +401,56 @@ export function extractRouteTarget(loc: {
       return {};
     }
     if (RESERVED_SPA_ROUTES.has(lower as NavView)) {
-      return { view: lower as NavView };
+      const qTag = params.get('tag')?.trim().replace(/^#/, '').toLowerCase();
+      return qTag && lower === 'explore'
+        ? { view: 'explore', tag: qTag }
+        : { view: lower as NavView };
     }
     return { identifier: decodedPath };
   }
 
   return {};
+}
+
+export function isSubdomainCosanostrHost(hostname: string): boolean {
+  const host = String(hostname || '').toLowerCase().split(':')[0];
+  return host.endsWith('.cosanostr') && host.length > '.cosanostr'.length;
+}
+
+export function getApexOriginFromLocation(loc?: {
+  protocol?: string;
+  port?: string;
+}): string {
+  const proto = loc?.protocol === 'http:' ? 'http:' : 'https:';
+  const port = loc?.port ? `:${loc.port}` : '';
+  return `${proto}//cosanostr${port}`;
+}
+
+export function buildApexSearchUrl(
+  rawQuery: string,
+  apexOrigin = 'https://cosanostr'
+): string {
+  const base = String(apexOrigin || 'https://cosanostr').trim().replace(/\/+$/, '');
+  let clean = String(rawQuery || '').trim();
+  if (!clean) return `${base}/`;
+  if (clean.startsWith('#')) {
+    const tag = clean.slice(1).trim().toLowerCase();
+    return tag ? `${base}/explore?tag=${encodeURIComponent(tag)}` : `${base}/explore`;
+  }
+  const cosanostrPrefix = clean.match(/^(?:https?:\/\/)?(?:[^/]+\/)?cosanostr\/(.+)$/i);
+  if (cosanostrPrefix?.[1]) {
+    clean = cosanostrPrefix[1].replace(/^\/+|\/+$/g, '');
+  }
+  clean = clean.replace(/^\/+|\/+$/g, '');
+  return `${base}/${encodeURIComponent(clean)}`;
+}
+
+export function buildApexTabUrl(
+  view: NavView,
+  apexOrigin = 'https://cosanostr'
+): string {
+  const base = String(apexOrigin || 'https://cosanostr').trim().replace(/\/+$/, '');
+  return view === 'home' ? `${base}/` : `${base}/${view}`;
 }
 
 export function buildShareableProfileUrl(

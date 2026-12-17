@@ -47,6 +47,15 @@ export const INDEXER_RELAYS: string[] = [
   'wss://relay.damus.io',
 ];
 
+export const RELIABLE_NOTE_RELAYS: string[] = [
+  'wss://relay.damus.io',
+  'wss://relay.primal.net',
+  'wss://nos.lol',
+  'wss://relay.snort.social',
+  'wss://nostr.mom',
+  'wss://relay.nostr.band',
+];
+
 export const RELAYS_STORAGE_KEY = 'cosanostr-relays';
 export const EVENT_CACHE_KEY = 'cosanostr-event-cache';
 const EVENT_CACHE_MAX = 200;
@@ -1809,8 +1818,14 @@ export class RelayPoolManager {
     }
 
     const promise = (async (): Promise<NostrEvent[]> => {
-      const connected = await this.ensureRelaysConnected(targetRelays, 2600);
-      const activeTargets = connected.length ? connected : targetRelays.slice(0, 4);
+      const connected = await this.ensureRelaysConnected(targetRelays, 2200);
+      const connecting = targetRelays.filter((u) => {
+        const ws = this.sockets.get(u);
+        return Boolean((ws && ws.readyState === WS_CONNECTING) || this.connectPromises.has(u));
+      });
+      const activeTargets = connected.length
+        ? Array.from(new Set([...connected, ...connecting]))
+        : targetRelays.slice(0, 5);
       if (!activeTargets.length) return [];
 
       const timeoutMs = opts.timeoutMs ?? 3800;
@@ -1903,8 +1918,12 @@ export class RelayPoolManager {
 
   async ensureReady(): Promise<void> {
     await eventStore.ensureHydrated();
-    if (!this.getReadSockets().length) {
-      await this.connectAll();
+    const nonIndexerOpen = this.getReadSockets().filter((s) => !isIndexerRelayUrl(s.url));
+    if (!nonIndexerOpen.length) {
+      await Promise.race([
+        this.connectAll(),
+        new Promise<void>((r) => setTimeout(r, 1400)),
+      ]);
     }
   }
 
@@ -1917,7 +1936,7 @@ export class RelayPoolManager {
 
     const addCandidate = (url: string, bonus = 0) => {
       const clean = normalizeRelayUrl(url);
-      if (!clean || seen.has(clean)) return;
+      if (!clean || seen.has(clean) || isIndexerRelayUrl(clean)) return;
       seen.add(clean);
       const rec = eventStore.getRelayStatsSync(clean);
       if (this.nip66Enabled && rec?.nip66Status === 'dead') return;
@@ -2148,80 +2167,85 @@ export class RelayPoolManager {
 
     // 2. Discover author's kind:10002 if missing (quick targeted indexer check)
     if (!eventStore.getNip65RelaysSync(cleanPub)) {
-      await this.batchResolveNip65([cleanPub], 2000);
+      await this.batchResolveNip65([cleanPub], 1600);
     }
 
-    // 3. Build targeted outbox + fallback relay list
+    // 3. Build targeted outbox + reliable public note relay list (never indexer-only relays)
     const outboxRelays = this.resolveWriteRelaysForAuthor(cleanPub, 3);
     const identityHints = (opts.identityRelays || [])
       .map((u) => normalizeRelayUrl(u))
-      .filter(Boolean);
-    const homeFallbacks = this.selectBestReadRelays([{ authors: [cleanPub], kinds: [1] }], 2);
+      .filter((u) => Boolean(u && !isIndexerRelayUrl(u)));
+    const homeFallbacks = this.selectBestReadRelays([{ authors: [cleanPub], kinds: [1] }], 4);
     const personal =
       this.personalRelay.enabled ? normalizeRelayUrl(this.personalRelay.url) : '';
 
     const noteRelays = Array.from(
-      new Set([personal, ...identityHints, ...outboxRelays, ...homeFallbacks].filter(Boolean))
+      new Set(
+        [
+          personal,
+          ...identityHints.slice(0, 2),
+          ...outboxRelays,
+          ...homeFallbacks,
+          ...RELIABLE_NOTE_RELAYS,
+        ].filter(Boolean)
+      )
+    ).slice(0, 7);
+
+    const metaRelays = Array.from(
+      new Set([...noteRelays.slice(0, 3), ...INDEXER_RELAYS.slice(0, 3)].filter(Boolean))
     ).slice(0, 6);
 
-    const metaNeeded = !initialLocal.metaEvent || !initialLocal.contactEvent;
-    const tasks: Array<Promise<NostrEvent[]>> = [];
+    const noteFilter: NostrFilter = {
+      authors: [cleanPub],
+      kinds: [1],
+      limit: noteLimit,
+      ...(typeof opts.since === 'number' ? { since: opts.since } : {}),
+      ...(typeof opts.until === 'number' ? { until: opts.until } : {}),
+    };
 
-    if (metaNeeded) {
-      // Single merged filter for profile metadata + contacts + relay list + notes
-      const filters: NostrFilter[] = [
-        { authors: [cleanPub], kinds: [0, 3, 10002], limit: 6 },
+    // Send dedicated single-filter queries so NIP-11 max_filters=1 relays never drop kind:1 notes
+    const tasks: Array<Promise<NostrEvent[]>> = [
+      this.queryOnRelays(noteRelays, noteFilter, {
+        timeoutMs: opts.timeoutMs ?? 4500,
+        earlyCount: 0,
+        priority: 'high',
+        onEvent: opts.onEvent,
+      }),
+      this.queryOnRelays(
+        metaRelays,
+        { authors: [cleanPub], kinds: [0, 3, 10002], limit: 8 },
         {
-          authors: [cleanPub],
-          kinds: [1],
-          limit: noteLimit,
-          ...(typeof opts.since === 'number' ? { since: opts.since } : {}),
-          ...(typeof opts.until === 'number' ? { until: opts.until } : {}),
-        },
-      ];
-      tasks.push(
-        this.queryOnRelays(noteRelays, filters, {
-          timeoutMs: opts.timeoutMs ?? 4200,
+          timeoutMs: 3200,
+          earlyCount: 0,
           priority: 'high',
           onEvent: opts.onEvent,
-        })
-      );
-      // Also check 1 indexer specifically for kind:0/10002 if metadata is missing
-      const idx = INDEXER_RELAYS.find((u) => !noteRelays.includes(normalizeRelayUrl(u)));
-      if (idx) {
-        tasks.push(
-          this.queryOnRelays(
-            [idx],
-            [{ authors: [cleanPub], kinds: [0, 3, 10002], limit: 6 }],
-            { timeoutMs: 2600, priority: 'high', onEvent: opts.onEvent }
-          )
-        );
-      }
-    } else {
-      // Incremental / paginated notes fetch (+ lightweight kind:0/3/10002 refresh merged into 2 filters)
-      const noteFilter: NostrFilter = {
-        authors: [cleanPub],
-        kinds: [1],
-        limit: noteLimit,
-      };
-      if (typeof opts.until === 'number') noteFilter.until = opts.until;
-      else if (typeof opts.since === 'number') noteFilter.since = opts.since;
-
-      tasks.push(
-        this.queryOnRelays(
-          noteRelays,
-          [{ authors: [cleanPub], kinds: [0, 3, 10002], limit: 4 }, noteFilter],
-          {
-            timeoutMs: opts.timeoutMs ?? 4000,
-            priority: 'high',
-            onEvent: opts.onEvent,
-          }
-        )
-      );
-    }
+        }
+      ),
+    ];
 
     await Promise.allSettled(tasks);
-    return buildResultFromStore(noteRelays);
+    const resultAfterPrimary = buildResultFromStore(noteRelays);
+
+    // 4. Secondary fallback sweep across major public note relays if primary relays returned 0 notes
+    if (resultAfterPrimary.noteEvents.length === 0 && typeof opts.until !== 'number') {
+      const configuredRead = this.configs
+        .filter((c) => c.read && !isIndexerRelayUrl(c.url))
+        .map((c) => normalizeRelayUrl(c.url))
+        .filter(Boolean);
+      const fallbackRelays = Array.from(
+        new Set([...RELIABLE_NOTE_RELAYS, ...configuredRead].filter((u) => !noteRelays.includes(u)))
+      );
+      const retryTargets = fallbackRelays.length ? fallbackRelays : RELIABLE_NOTE_RELAYS;
+      await this.queryOnRelays(retryTargets.slice(0, 6), noteFilter, {
+        timeoutMs: 3600,
+        earlyCount: 0,
+        priority: 'high',
+        onEvent: opts.onEvent,
+      });
+      return buildResultFromStore(Array.from(new Set([...noteRelays, ...retryTargets])));
+    }
+
+    return resultAfterPrimary;
   }
 
   // ---------- Debounced Subscription Merging / Hydration ----------

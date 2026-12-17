@@ -1,0 +1,18 @@
+[Unit]
+Description=Cosa Nostr Web, HNS/DNS/ENS Resolver & OG Server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/www/cosanostr
+Environment=NODE_ENV=production
+Environment=SEO_CANONICAL_ORIGIN=https://cosanostr
+Environment=PORT=6666
+ExecStart=/usr/bin/node /var/www/cosanostr/server.ts
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

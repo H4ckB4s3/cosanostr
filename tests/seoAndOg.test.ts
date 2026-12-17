@@ -1,9 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  buildApexSearchUrl,
+  buildApexTabUrl,
   buildShareableProfileUrl,
   extractRouteTarget,
+  getApexOriginFromLocation,
+  isSubdomainCosanostrHost,
 } from '../src/lib/identity/resolver.ts';
+import { formatFollowDisplay } from '../src/components/FollowingView.tsx';
+import {
+  isReplyNote,
+  resolveFollowParams,
+} from '../src/components/ProfileView.tsx';
 import {
   buildPassportOgImagePath,
   DEFAULT_SEO_SETTINGS,
@@ -82,6 +91,43 @@ test('extractRouteTarget handles sld.html, tld.html, metaTarget, subdomain, and 
     }),
     { view: 'explore' }
   );
+
+  assert.deepEqual(
+    extractRouteTarget({
+      hostname: 'cosanostr',
+      pathname: '/explore',
+      search: '?tag=Bitcoin',
+      hash: '',
+    }),
+    { view: 'explore', tag: 'bitcoin' }
+  );
+});
+
+test('subdomain search and tab navigation redirect cleanly back to apex cosanostr', () => {
+  assert.equal(isSubdomainCosanostrHost('hnstld.cosanostr'), true);
+  assert.equal(isSubdomainCosanostrHost('cosanostr'), false);
+  assert.equal(isSubdomainCosanostrHost('localhost:6666'), false);
+
+  assert.equal(
+    getApexOriginFromLocation({ protocol: 'https:', port: '' }),
+    'https://cosanostr'
+  );
+  assert.equal(
+    buildApexSearchUrl('domain.com', 'https://cosanostr'),
+    'https://cosanostr/domain.com'
+  );
+  assert.equal(
+    buildApexSearchUrl('#handshake', 'https://cosanostr'),
+    'https://cosanostr/explore?tag=handshake'
+  );
+  assert.equal(
+    buildApexTabUrl('home', 'https://cosanostr'),
+    'https://cosanostr/'
+  );
+  assert.equal(
+    buildApexTabUrl('following', 'https://cosanostr'),
+    'https://cosanostr/following'
+  );
 });
 
 test('buildShareableProfileUrl formats HNS TLDs as subdomains and SLDs/ENS as paths', () => {
@@ -108,6 +154,50 @@ test('buildShareableProfileUrl formats HNS TLDs as subdomains and SLDs/ENS as pa
     ),
     'https://cosanostr/vitalik.eth'
   );
+});
+
+test('formatFollowDisplay and resolveFollowParams preserve domain vs npub follow intent', () => {
+  const sampleNpub = 'npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5z0qfj';
+
+  // Following from hnstld.cosanostr saves and renders 'hnstld'
+  const hnsParams = resolveFollowParams(
+    { kind: 'hns_tld', domain: 'hnstld', ensName: null, nip05: null },
+    { domain: 'other.com', nip05: 'a@b.com' }
+  );
+  assert.deepEqual(hnsParams, { domain: 'hnstld', nip05: 'a@b.com' });
+
+  const hnsDisplay = formatFollowDisplay({
+    npub: sampleNpub,
+    domain: hnsParams.domain,
+    nip05: hnsParams.nip05,
+    type: 'domain',
+  });
+  assert.equal(hnsDisplay.name, 'hnstld');
+  assert.equal(hnsDisplay.handle, '@hnstld');
+
+  // Following from npub saves only npub (does not attach cached domain)
+  const npubParams = resolveFollowParams(
+    { kind: 'npub', domain: 'hnstld', ensName: null, nip05: 'a@b.com' },
+    { domain: 'hnstld', nip05: 'a@b.com' }
+  );
+  assert.deepEqual(npubParams, { domain: null, nip05: null });
+
+  const npubDisplay = formatFollowDisplay({
+    npub: sampleNpub,
+    domain: npubParams.domain,
+    nip05: npubParams.nip05,
+    type: 'npub',
+  });
+  assert.match(npubDisplay.name, /^npub1/);
+  assert.match(npubDisplay.handle, /^@npub1/);
+});
+
+test('isReplyNote keeps standalone notes citing another event via mention under Notes', () => {
+  assert.equal(isReplyNote({ tags: [] }), false);
+  assert.equal(isReplyNote({ tags: [['e', 'abcd', '', 'mention']] }), false);
+  assert.equal(isReplyNote({ tags: [['e', 'abcd', '', 'reply']] }), true);
+  assert.equal(isReplyNote({ tags: [['e', 'abcd', '', 'root']] }), true);
+  assert.equal(isReplyNote({ tags: [['e', 'abcd']] }), true);
 });
 
 test('resolveEntryDescriptor routes sld.html, tld.html, and index.html accurately', () => {
@@ -177,7 +267,7 @@ test('injectSeoAndOgHtml injects dynamic OG Passport metadata and escapes untrus
 
 test('renderPassportOgPng and renderDefaultOgPng generate valid PNG images safely', () => {
   const defaultPng = renderDefaultOgPng({
-    title: 'Cosa Nostr',
+    title: 'Cosa Nostr — Handshake, DNS & ENS',
     canonicalOrigin: 'https://cosanostr',
   });
   assert.equal(defaultPng.subarray(0, 8).equals(PNG_MAGIC), true);

@@ -75,21 +75,45 @@ npm start        # Run production server (PORT=3000)
 
 ## VPS Deployment Guide (`https://cosanostr` + Nginx)
 
-1. **DNS / Handshake On-Chain Records**:
+1. **Install Node.js 22 LTS (Required)**
+   Vite 8 and native TypeScript execution (`node server.ts`) require **Node.js `>=22.12.0`** (Ubuntu/Debian default `apt` Node packages are too old and fail with `SyntaxError: Unexpected token '.'` in `vite.js`). Install Node 22 LTS on your VPS:
+   ```bash
+   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+   sudo apt-get install -y nodejs
+   node -v   # Should print v22.x.x
+   ```
+2. **DNS / Handshake On-Chain Records**:
    - In your HNS domain zone for `cosanostr`, point `@` (`A`/`AAAA`) and `*` wildcard (`A`/`AAAA`) to your VPS IP.
    - If using **DANE/TLSA** (for Handshake TLS via `letsdane` / Fingertip / HNS browsers), publish your `_443._tcp` TLSA record matching your server certificate.
-2. **Build & Run App on VPS**:
+3. **Build & Run App on VPS (Port 6666)**:
    ```bash
    git clone <your-repo-url> /var/www/cosanostr
    cd /var/www/cosanostr
+   rm -rf node_modules dist
    npm install
    npm run build
-   NODE_ENV=production SEO_CANONICAL_ORIGIN=https://cosanostr PORT=3000 npm start
+   ls dist
    ```
-   (Run under `systemd` or `pm2` to keep port `3000` alive across reboots.)
-3. **Configure Nginx**:
-   - Copy `deploy/nginx-cosanostr.conf` to `/etc/nginx/sites-available/cosanostr.conf`, update `ssl_certificate` / `ssl_certificate_key` and `root /var/www/cosanostr/dist`, symlink into `/etc/nginx/sites-enabled/`, test with `nginx -t`, and reload Nginx.
-4. **Verify**:
+   Install and start the `systemd` unit on port `6666`:
+   ```bash
+   sudo cp /var/www/cosanostr/deploy/cosanostr.service /etc/systemd/system/cosanostr.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now cosanostr
+   sudo systemctl status cosanostr
+   ```
+   *(Or test manually with `NODE_ENV=production SEO_CANONICAL_ORIGIN=https://cosanostr PORT=6666 npm start`. If you run Node `<22.18`, use `npx tsx server.ts` instead of `node server.ts`.)*
+4. **Configure Nginx**:
+   - Copy `deploy/nginx-cosanostr.conf` to `/etc/nginx/sites-available/cosanostr.conf` (configured for upstream `127.0.0.1:6666`), update `ssl_certificate` / `ssl_certificate_key` and `root /var/www/cosanostr/dist`, symlink into `/etc/nginx/sites-enabled/`, test with `nginx -t`, and reload Nginx.
+5. **Verify**:
    - `https://cosanostr` -> serves `index.html` + `/api/og/default.png`
    - `https://cosanostr/domain.com` -> serves `sld.html` + resolves `domain.com` TXT records + serves `/api/og/passport.png?id=domain.com&type=sld`
    - `https://hnstld.cosanostr` -> serves `tld.html` + resolves `hnstld` HNS TXT records + serves `/api/og/passport.png?id=hnstld&type=tld`
+
+---
+
+## License — Commercial / Paid Use Only
+
+Copyright © 2026 Cosa Nostr / WVMedia (`info@wvmedia.be`). **All Rights Reserved.**
+
+See [`LICENSE`](./LICENSE) for full terms. No one may use, copy, modify, host, deploy, or distribute this software without a paid written commercial license from the copyright holder (`info@wvmedia.be`).
+
